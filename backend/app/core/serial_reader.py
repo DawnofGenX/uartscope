@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 # frames and sends no terminator, and a payload byte may be 0x0A or 0x0D.
 # `serial` is the default protocol id and is text -- it must stay line-framed,
 # because gap framing merges a burst of text lines into one delivery.
-BINARY_PROTOCOLS = frozenset({'modbus_rtu', 'can', 'can_dbc', 'i2c', 'spi'})
+BINARY_PROTOCOLS = frozenset({'modbus_rtu', 'can', 'can_dbc', 'i2c', 'spi', 'rf_sentinel_bin'})
 
 
 def _is_binary_protocol(protocol: Optional[str]) -> bool:

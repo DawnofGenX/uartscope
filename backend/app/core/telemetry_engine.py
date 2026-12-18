@@ -20,6 +20,18 @@ JSON_METRIC_KEYS = {"temp", "temperature", "humidity", "voltage", "current",
                     "power", "pressure", "altitude", "speed", "rpm",
                     "adc", "pwm", "freq", "frequency", "rssi", "snr"}
 
+RF_SENTINEL_METRICS = (
+    ("rssi_mean_dbm", "dBm"),
+    ("rssi_std_db", "dB"),
+    ("pkt_rate_hz", "Hz"),
+    ("mgmt_pct", "%"),
+    ("deauth_count", "count"),
+    ("predicted_class", None),
+    ("confidence", None),
+    ("inference_us", "µs"),
+    ("dma_drops", "count"),
+)
+
 
 @dataclass
 class Metric:
@@ -53,12 +65,22 @@ class TelemetryEngine:
         self._callbacks.append(fn)
 
     async def process_line(self, device_id: str, session_id: str, raw_line: str):
-        """Process a single line of data from a device."""
-        raw_line = raw_line.strip()
-        if not raw_line:
+        """Process a single line (or binary frame) of data from a device."""
+        if isinstance(raw_line, (bytes, bytearray)):
+            raw_bytes: Optional[bytes] = bytes(raw_line)
+            clean_line = raw_bytes.decode("utf-8", errors="replace").strip()
+        else:
+            raw_bytes = getattr(raw_line, "raw_bytes", None)
+            clean_line = raw_line.strip() if isinstance(raw_line, str) else ""
+
+        if not clean_line and not raw_bytes:
             return
 
-        msg = self._parse(raw_line)
+        from app.core.device_manager import device_manager
+        device = device_manager.get_device(device_id)
+        protocol = getattr(device, "protocol", None) if device else None
+
+        msg = self._parse(clean_line, raw_bytes=raw_bytes, protocol=protocol)
         device_key = f"{device_id}:{msg.timestamp.isoformat()}"
 
         # Store metrics in history
@@ -88,9 +110,37 @@ class TelemetryEngine:
         # session recorder and the alert engine consume the same single parse.
         return msg
 
-    def _parse(self, line: str) -> ParsedMessage:
-        """Parse a line into structured data."""
+    def _parse(
+        self,
+        line: str,
+        raw_bytes: Optional[bytes] = None,
+        protocol: Optional[str] = None,
+    ) -> ParsedMessage:
+        """Parse a line or binary frame into structured data."""
         msg = ParsedMessage(raw=line, timestamp=datetime.utcnow(), message_type="log")
+
+        # Try RF Sentinel 34-byte binary telemetry frame when raw bytes are available
+        if raw_bytes is not None:
+            from app.core.protocol_decoder import protocol_manager
+            decoder = protocol_manager.get_decoder("rf_sentinel_bin")
+            is_rf_proto = (protocol or "").strip().lower() == "rf_sentinel_bin"
+            if decoder is not None and (is_rf_proto or decoder.can_decode(raw_bytes) > 0.3):
+                decoded = decoder.decode(raw_bytes)
+                msg.message_type = "packet"
+                msg.decoded = decoded
+                if decoded.get("crc_valid"):
+                    for metric_name, unit in RF_SENTINEL_METRICS:
+                        val = decoded.get(metric_name)
+                        if isinstance(val, (int, float)):
+                            msg.metrics.append(
+                                Metric(
+                                    name=metric_name,
+                                    value=float(val),
+                                    unit=unit,
+                                    timestamp=msg.timestamp,
+                                )
+                            )
+                return msg
 
         # Try JSON parsing first
         if line.startswith("{") and line.endswith("}"):
