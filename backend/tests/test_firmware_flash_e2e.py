@@ -101,7 +101,7 @@ class TestFlashE2E:
             "--port", port,
             "--baud", "921600",
             "write_flash",
-            "0x1000",
+            "0x10000",
             str(bin_file),
         ]
 
@@ -118,7 +118,7 @@ class TestFlashE2E:
             "--port", "/dev/ttyUSB0",
             "--baud", "115200",
             "write_flash",
-            "0x1000",
+            "0x10000",
             str(bin_file),
         ]
 
@@ -226,7 +226,7 @@ class TestCompileE2E:
         assert len(calls) == 1, f"expected exactly one arduino-cli invocation, got {calls}"
         argv = calls[0]["argv"]
         assert argv[0] == str(bin_dir / "arduino-cli")
-        assert argv[1:] == ["compile", "--fqbn", "esp32:esp32:esp32", str(sketch_dir)]
+        assert argv[1:] == ["compile", "--export-binaries", "--fqbn", "esp32:esp32:esp32", str(sketch_dir)]
 
     def test_compile_nonzero_exit_surfaced_with_stderr(self, tmp_path, stub_bin, monkeypatch):
         """A non-zero arduino-cli exit is a failure carrying its stderr."""

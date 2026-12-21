@@ -23,12 +23,14 @@ JSON_METRIC_KEYS = {"temp", "temperature", "humidity", "voltage", "current",
 RF_SENTINEL_METRICS = (
     ("rssi_mean_dbm", "dBm"),
     ("rssi_std_db", "dB"),
+    ("noise_floor_dbm", "dBm"),
     ("pkt_rate_hz", "Hz"),
     ("mgmt_pct", "%"),
     ("deauth_count", "count"),
-    ("predicted_class", None),
-    ("confidence", None),
+    ("predicted_class", "class"),
+    ("confidence", "ratio"),
     ("inference_us", "µs"),
+    ("adc_rms", "LSB"),
     ("dma_drops", "count"),
 )
 
@@ -49,6 +51,7 @@ class ParsedMessage:
     metrics: List[Metric] = field(default_factory=list)
     log_level: Optional[str] = None
     decoded: Optional[Dict[str, Any]] = None
+    formatted: Optional[str] = None
 
 
 class TelemetryEngine:
@@ -57,6 +60,7 @@ class TelemetryEngine:
     def __init__(self):
         self._callbacks: List[Callable[[ParsedMessage], None]] = []
         self._buffer: Dict[str, str] = {}  # device_id -> line buffer
+        self._bin_buffers: Dict[str, bytearray] = {}  # device_id -> binary stream buffer
         self._metrics_history: Dict[str, List[Metric]] = {}  # metric_name -> history
         self._lock = asyncio.Lock()
 
@@ -80,7 +84,7 @@ class TelemetryEngine:
         device = device_manager.get_device(device_id)
         protocol = getattr(device, "protocol", None) if device else None
 
-        msg = self._parse(clean_line, raw_bytes=raw_bytes, protocol=protocol)
+        msg = self._parse(clean_line, raw_bytes=raw_bytes, protocol=protocol, device_id=device_id)
         device_key = f"{device_id}:{msg.timestamp.isoformat()}"
 
         # Store metrics in history
@@ -110,27 +114,70 @@ class TelemetryEngine:
         # session recorder and the alert engine consume the same single parse.
         return msg
 
+    @staticmethod
+    def _format_rf_sentinel_frame(frame: Dict[str, Any]) -> str:
+        if not frame.get("crc_valid"):
+            return "[RF_SENTINEL] CRC-16 ERROR"
+        cls_name = frame.get("class_name", "UNKNOWN")
+        conf_pct = float(frame.get("confidence", 0.0)) * 100.0
+        return (
+            f"[RF_SENTINEL] ch={frame.get('channel', 0)} {cls_name} ({conf_pct:.1f}%) "
+            f"rssi={float(frame.get('rssi_mean_dbm', 0.0)):.1f}dBm "
+            f"nf={int(frame.get('noise_floor_dbm', -95))}dBm "
+            f"rate={int(frame.get('pkt_rate_hz', 0))}Hz "
+            f"deauth={int(frame.get('deauth_count', 0))} "
+            f"infer={int(frame.get('inference_us', 0))}us "
+            f"adc={int(frame.get('adc_rms', 0))}"
+        )
+
     def _parse(
         self,
         line: str,
         raw_bytes: Optional[bytes] = None,
         protocol: Optional[str] = None,
+        device_id: str = "_default",
     ) -> ParsedMessage:
         """Parse a line or binary frame into structured data."""
         msg = ParsedMessage(raw=line, timestamp=datetime.utcnow(), message_type="log")
 
-        # Try RF Sentinel 34-byte binary telemetry frame when raw bytes are available
+        # Try RF Sentinel 34-byte binary telemetry frame stream when raw bytes are available
         if raw_bytes is not None:
             from app.core.protocol_decoder import protocol_manager
             decoder = protocol_manager.get_decoder("rf_sentinel_bin")
             is_rf_proto = (protocol or "").strip().lower() == "rf_sentinel_bin"
-            if decoder is not None and (is_rf_proto or decoder.can_decode(raw_bytes) > 0.3):
-                decoded = decoder.decode(raw_bytes)
+            existing_buf = self._bin_buffers.get(device_id)
+            has_pending = bool(existing_buf)
+            if decoder is not None and (is_rf_proto or has_pending or decoder.can_decode(raw_bytes) > 0.3):
+                buf = self._bin_buffers.setdefault(device_id, bytearray())
+                buf.extend(raw_bytes)
+                frames = decoder.decode_stream(buf)
+                if len(buf) > 4096:
+                    del buf[:-4096]
+
                 msg.message_type = "packet"
-                msg.decoded = decoded
-                if decoded.get("crc_valid"):
+                if not frames:
+                    msg.decoded = {
+                        "type": "rf_sentinel_bin",
+                        "pending": True,
+                        "crc_errors": 0,
+                    }
+                    return msg
+
+                crc_err_count = sum(1 for f in frames if not f.get("crc_valid"))
+                last_frame = dict(frames[-1])
+                if len(frames) > 1:
+                    last_frame["frames"] = frames
+                last_frame["crc_errors"] = crc_err_count
+                msg.decoded = last_frame
+                msg.formatted = "\n".join(
+                    self._format_rf_sentinel_frame(f) for f in frames
+                )
+
+                for frame in frames:
+                    if not frame.get("crc_valid"):
+                        continue
                     for metric_name, unit in RF_SENTINEL_METRICS:
-                        val = decoded.get(metric_name)
+                        val = frame.get(metric_name)
                         if isinstance(val, (int, float)):
                             msg.metrics.append(
                                 Metric(
@@ -243,8 +290,10 @@ class TelemetryEngine:
             keys_to_remove = [k for k in self._metrics_history if k.startswith(prefix)]
             for k in keys_to_remove:
                 del self._metrics_history[k]
+            self._bin_buffers.pop(device_id, None)
         else:
             self._metrics_history.clear()
+            self._bin_buffers.clear()
 
 
 # Singleton

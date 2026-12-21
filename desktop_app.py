@@ -150,6 +150,117 @@ def get_sessions():
 # of terminal_page(), which made it unreachable from any other screen.
 _LINE_BUFFER: dict[str, list] = {'lines': []}
 
+# UI-level serial tap registry so Terminal and Decoder can subscribe to a
+# running device stream without re-calling serial_reader.start_device().
+# If the backend SerialReader ever exposes add_listener/remove_listener, we
+# forward to it as well.
+_SERIAL_LISTENERS: dict[int, tuple] = {}
+_SERIAL_LISTENER_SEQ = 0
+
+
+def _add_serial_listener(callback, device_id=None):
+    """Register a callback(device_id, session_id, data, parsed=None) for live serial data."""
+    global _SERIAL_LISTENER_SEQ
+    _SERIAL_LISTENER_SEQ += 1
+    token = _SERIAL_LISTENER_SEQ
+    _SERIAL_LISTENERS[token] = (device_id, callback)
+    if hasattr(serial_reader, 'add_listener'):
+        try:
+            serial_reader.add_listener(callback)
+        except Exception:
+            pass
+    return token
+
+
+def _remove_serial_listener(token):
+    """Unregister a previously added serial listener token."""
+    entry = _SERIAL_LISTENERS.pop(token, None)
+    if entry is not None and hasattr(serial_reader, 'remove_listener'):
+        try:
+            serial_reader.remove_listener(entry[1])
+        except Exception:
+            pass
+
+
+def _dispatch_serial_tap(dev_id, sess_id, data, parsed=None):
+    """Fan out incoming serial frames to active UI listeners."""
+    for _token, (target_dev_id, cb) in list(_SERIAL_LISTENERS.items()):
+        if target_dev_id is not None and target_dev_id != dev_id:
+            continue
+        try:
+            res = cb(dev_id, sess_id, data, parsed)
+            if asyncio.iscoroutine(res):
+                asyncio.create_task(res)
+        except Exception:
+            logger.exception("serial listener callback failed")
+
+
+def _resolve_selected_device():
+    """Return the active device, auto-selecting first streaming or registered device if needed."""
+    global selected_device
+    all_devs = device_manager.get_all_devices()
+    if selected_device is not None:
+        dev_id = getattr(selected_device, 'id', None)
+        if dev_id == 'demo-device' and not all_devs:
+            return selected_device
+        live_dev = device_manager.get_device(dev_id) if dev_id else None
+        if live_dev is not None:
+            selected_device = live_dev
+            return selected_device
+        selected_device = None
+
+    for dev in all_devs:
+        if getattr(dev, 'status', None) == 'streaming':
+            selected_device = dev
+            return selected_device
+    for dev in all_devs:
+        if getattr(dev, 'status', None) == 'connected':
+            selected_device = dev
+            return selected_device
+    if all_devs:
+        selected_device = all_devs[0]
+        return selected_device
+    return None
+
+
+def _get_session_data_sync(sid):
+    """Return in-memory session dict if available (supports get_session or _sessions)."""
+    if not sid:
+        return None
+    if hasattr(session_recorder, 'get_session'):
+        return session_recorder.get_session(sid)
+    sessions_map = getattr(session_recorder, '_sessions', {})
+    return sessions_map[sid] if sid in sessions_map else None
+
+
+def _format_parsed_summary(parsed, line):
+    """Produce a clean human-readable summary for text or binary SerialData frames."""
+    formatted = getattr(parsed, 'formatted', None)
+    if formatted:
+        return formatted
+    decoded = getattr(parsed, 'decoded', None)
+    if isinstance(decoded, dict):
+        if decoded.get('type') == 'rf_sentinel_bin':
+            if not decoded.get('crc_valid', True):
+                return f"RF Sentinel [CRC ERR] {decoded.get('error', '')}".strip()
+            conf = decoded.get('confidence', 0.0)
+            return (
+                f"RF ch={decoded.get('channel', '?')} "
+                f"{decoded.get('class_name', 'UNKNOWN')} ({conf:.0%}) "
+                f"rssi={decoded.get('rssi_mean_dbm', '?')}dBm "
+                f"pkt={decoded.get('pkt_rate_hz', '?')}Hz "
+                f"deauth={decoded.get('deauth_count', 0)}"
+            )
+    raw_bytes = getattr(line, 'raw_bytes', None)
+    if getattr(line, 'decode_error', False) and raw_bytes:
+        return raw_bytes.hex(' ').upper()
+    text = str(line).strip()
+    if text:
+        return text
+    if raw_bytes:
+        return raw_bytes.hex(' ').upper()
+    return ''
+
 
 NAV_ITEMS = [
     ('devices', 'devices', 'Devices', True),
@@ -353,43 +464,79 @@ def devices_page():
                 'reconnect': toggle_reconnect,
                 'terminal': open_terminal,
                 'charts': open_charts,
+                'configure': configure_device,
+                'disconnect': disconnect_device,
+                'delete': delete_device,
             })
 
     async def start_device(device):
+        global selected_device
         try:
-            await device_manager.connect(device.id)
+            ok = await device_manager.connect(device.id)
+            if not ok:
+                ui.notify(f"Could not open {device.port}", type='negative')
+                refresh_devices()
+                return
             session_id = str(uuid.uuid4())
             await session_recorder.start_session(session_id, device.id, f"Session {device.name}")
             device.session_id = session_id
             device.status = 'streaming'
 
             async def on_data(dev_id=device.id, sess_id=session_id, line=""):
+                raw_bytes = getattr(line, "raw_bytes", None)
+                byte_count = len(raw_bytes) if raw_bytes else len(str(line).encode("utf-8", errors="replace"))
+                await performance_tracker.on_packet_received(dev_id, byte_count)
+
                 parsed = await telemetry_engine.process_line(
                     dev_id, sess_id, line)
-                await session_recorder.record_packet(
-                    sess_id, {"device_id": dev_id, "raw": line})
+                decoded = getattr(parsed, "decoded", None)
+                if isinstance(decoded, dict) and decoded.get("crc_valid") is False:
+                    await performance_tracker.on_error(dev_id, "checksum")
+                    dev_obj = device_manager.get_device(dev_id)
+                    if dev_obj is not None:
+                        dev_obj.error_count += 1
 
-                # Record the parsed metrics into the session. Nothing did this
-                # before, so every recorded session in the product had an empty
-                # metric list and the session Metrics tab had nothing to show.
+                summary = _format_parsed_summary(parsed, line)
+                raw_hex = (
+                    raw_bytes.hex(" ").upper()
+                    if raw_bytes
+                    else str(line).encode("utf-8", errors="replace").hex(" ").upper()
+                )
+                await session_recorder.record_packet(
+                    sess_id, {
+                        "device_id": dev_id,
+                        "raw": str(line),
+                        "raw_hex": raw_hex,
+                        "summary": summary,
+                    })
+
+                ts_now = datetime.utcnow().strftime('%H:%M:%S')
+                up_sum = summary.upper()
+                line_kind = (
+                    'error' if any(w in up_sum for w in ('ERROR', 'FATAL', 'CRC ERR')) else
+                    'warn' if any(w in up_sum for w in ('WARN', 'WARNING', 'DEAUTH_JAMMING', 'CONGESTION')) else
+                    'metric' if getattr(parsed, 'metrics', None) else 'log'
+                )
+                _LINE_BUFFER['lines'].append((ts_now, summary, line_kind, raw_hex))
+                del _LINE_BUFFER['lines'][:-5000]
+                _dispatch_serial_tap(dev_id, sess_id, line, parsed)
+
+                # Record the parsed metrics into the session.
                 for metric in getattr(parsed, 'metrics', None) or []:
                     await session_recorder.record_metric(
                         sess_id, {"name": metric.name, "value": metric.value,
                                   "unit": metric.unit,
                                   "timestamp": metric.timestamp.isoformat()})
 
-                # Evaluate alerts against the metrics this line actually
-                # produced, with their real units. v1 re-read get_latest_values
-                # -- every metric the device had ever sent -- and rebuilt each
-                # Metric with unit=None, discarding the unit inference and
-                # re-evaluating stale values on every single line.
+                # Evaluate alerts against the metrics this line actually produced.
                 for metric in getattr(parsed, 'metrics', None) or []:
                     await alert_engine.evaluate(
                         dev_id, sess_id,
                         Metric(name=metric.name, value=metric.value,
-                               unit=metric.unit, message_type="metric"))
+                               unit=metric.unit))
 
             await serial_reader.start_device(device_manager._devices[device.id], session_id, on_data)
+            selected_device = device_manager._devices[device.id]
             ui.notify(f"Started streaming from {device.name}", type='positive')
             refresh_devices()
         except Exception as e:
@@ -409,6 +556,81 @@ def devices_page():
         except Exception as e:
             ui.notify(f"Could not stop {device.name}: {e}", type='negative')
             refresh_devices()
+
+    async def disconnect_device(device):
+        try:
+            await serial_reader.stop_device(device.id)
+            dev_obj = device_manager.get_device(device.id)
+            if dev_obj and dev_obj.session_id:
+                await session_recorder.stop_session(dev_obj.session_id)
+                dev_obj.session_id = None
+            await device_manager.disconnect(device.id)
+            ui.notify(f"Disconnected {device.name}", type='info')
+            refresh_devices()
+        except Exception as e:
+            ui.notify(f"Could not disconnect {device.name}: {e}", type='negative')
+            refresh_devices()
+
+    async def delete_device(device):
+        global selected_device
+        try:
+            await serial_reader.stop_device(device.id)
+            dev_obj = device_manager.get_device(device.id)
+            if dev_obj and dev_obj.session_id:
+                await session_recorder.stop_session(dev_obj.session_id)
+            await device_manager.remove_device(device.id)
+            if selected_device is not None and getattr(selected_device, 'id', None) == device.id:
+                selected_device = None
+            ui.notify(f"Removed {device.name}", type='info')
+            refresh_devices()
+        except Exception as e:
+            ui.notify(f"Could not delete {device.name}: {e}", type='negative')
+            refresh_devices()
+
+    def configure_device(device):
+        proto_options = ['serial'] + [d['id'] for d in protocol_manager.list_decoders()]
+        if device.protocol and device.protocol not in proto_options:
+            proto_options.append(device.protocol)
+        baud_options = list(COMMON_BAUDRATES)
+        if device.baudrate and device.baudrate not in baud_options:
+            baud_options.append(device.baudrate)
+            baud_options.sort()
+
+        dlg = ui.dialog()
+        with dlg, ui.column().classes('us-dialog w-[420px] gap-3'):
+            ui.label(f'Configure {device.port}').classes('us-subhead')
+            name_in = ui.input('Name', value=device.name or device.port).classes('w-full us-input').props('outlined dense')
+            baud_in = ui.select(baud_options, value=device.baudrate or 115200, label='Baudrate').classes('w-full us-input').props('outlined dense')
+            proto_in = ui.select(proto_options, value=device.protocol or 'serial', label='Protocol').classes('w-full us-input').props('outlined dense')
+
+            async def _save():
+                new_name = (name_in.value or '').strip() or device.port
+                new_baud = int(baud_in.value or 115200)
+                new_proto = proto_in.value or 'serial'
+                if hasattr(device_manager, 'update_device'):
+                    res = device_manager.update_device(
+                        device.id, name=new_name, baudrate=new_baud, protocol=new_proto)
+                    if asyncio.iscoroutine(res):
+                        await res
+                else:
+                    dev_obj = device_manager.get_device(device.id)
+                    if dev_obj is not None:
+                        dev_obj.name = new_name
+                        dev_obj.baudrate = new_baud
+                        dev_obj.protocol = new_proto
+                        if dev_obj.serial_conn and dev_obj.serial_conn.is_open:
+                            try:
+                                dev_obj.serial_conn.baudrate = new_baud
+                            except Exception:
+                                pass
+                dlg.close()
+                ui.notify(f"Updated {new_name} ({new_baud} baud, {new_proto})", type='positive')
+                refresh_devices()
+
+            with ui.row().classes('w-full justify-end gap-2'):
+                _btn('Cancel', 'us-btn-ghost', dlg.close)
+                _btn('Save', 'us-btn-primary', _save)
+        dlg.open()
 
     async def toggle_reconnect(device):
         device.auto_reconnect = not device.auto_reconnect
@@ -432,15 +654,44 @@ def devices_page():
     refresh_devices()
 
 
-def _devices_body(stats, devices, scan_state, refresh, actions):
-    """Summary strip plus either the device rows or the empty state.
+def _open_manual_port_dialog(refresh):
+    """Dialog to manually register a serial port with custom name, baud, and protocol."""
+    proto_options = ['serial'] + [d['id'] for d in protocol_manager.list_decoders()]
+    dlg = ui.dialog()
+    with dlg, ui.column().classes('us-dialog w-[420px] gap-3'):
+        ui.label('Add Manual Port').classes('us-subhead')
+        port_in = ui.input('Port', placeholder='/dev/ttyACM0').classes('w-full us-input').props('outlined dense')
+        name_in = ui.input('Name (optional)', placeholder='ESP32 RF Sentinel').classes('w-full us-input').props('outlined dense')
+        baud_in = ui.select(COMMON_BAUDRATES, value=115200, label='Baudrate').classes('w-full us-input').props('outlined dense')
+        proto_in = ui.select(proto_options, value='serial', label='Protocol').classes('w-full us-input').props('outlined dense')
 
-    Split out of refresh_devices() so the whole body rebuilds inside one
-    `with container:` block -- see the comment there about the deleted-slot
-    RuntimeError.
-    """
+        async def _submit():
+            port_val = (port_in.value or '').strip()
+            if not port_val:
+                ui.notify('Port path is required', type='warning')
+                return
+            try:
+                dev = await device_manager.add_device(DeviceCreate(
+                    name=(name_in.value or '').strip() or port_val,
+                    port=port_val,
+                    baudrate=int(baud_in.value or 115200),
+                    protocol=proto_in.value or 'serial',
+                ))
+                dlg.close()
+                ui.notify(f"Added {dev.port} ({dev.baudrate} baud, {dev.protocol})", type='positive')
+                refresh()
+            except Exception as e:
+                ui.notify(f"Could not add {port_val}: {e}", type='negative')
+
+        with ui.row().classes('w-full justify-end gap-2'):
+            _btn('Cancel', 'us-btn-ghost', dlg.close)
+            _btn('Add', 'us-btn-primary', _submit)
+    dlg.open()
+
+
+def _devices_body(stats, devices, scan_state, refresh, actions):
+    """Summary strip, persistent toolbar, plus either the device rows or the empty state."""
     # ── Summary strip ────────────────────────────────────────────────────
-    # Real numbers the user acts on, not vanity metrics.
     with ui.row().classes('w-full gap-3'):
         for label, val, token in [
             ('Devices', f"{stats['connected']}/{stats['total']}", None),
@@ -450,28 +701,48 @@ def _devices_body(stats, devices, scan_state, refresh, actions):
         ]:
             with ui.column().classes('us-card flex-1 gap-1 !p-4'):
                 ui.label(label).classes('us-label us-muted')
-                # Colour the value only when it carries state; a count of
-                # zero is not an alarm.
                 ui.label(val).classes('us-metric').style(
                     f'color: {STATUS[token]}' if token else '')
+
+    # ── Persistent top toolbar ───────────────────────────────────────────
+    ports = scan_state.get('ports') or []
+    usb_ports = [
+        p for p in ports
+        if 'USB' in (p.get('port') or '').upper() or 'ACM' in (p.get('port') or '').upper()
+    ]
+    with ui.row().classes('us-toolbar w-full items-center gap-2 flex-wrap'):
+        scanning = scan_state['running']
+        scan_btn = _btn(
+            'Scanning…' if scanning else 'Scan for devices',
+            'us-btn-primary',
+            lambda: _run_scan(scan_state, refresh),
+        )
+        if scanning:
+            scan_btn.disable()
+        _btn('+ Add Manual Port', 'us-btn-secondary',
+             lambda: _open_manual_port_dialog(refresh))
+        if usb_ports:
+            target_port = usb_ports[0]
+            _btn(
+                '+ RF Sentinel (921600 · binary)',
+                'us-btn-secondary',
+                lambda p=target_port: _add_detected(
+                    p, refresh, baudrate=921600, protocol='rf_sentinel_bin'),
+            )
 
     if not devices:
         _devices_empty_state(scan_state, refresh)
     else:
         _device_rows(devices, refresh, actions)
+        if ports:
+            ui.label(f'DETECTED PORTS ({len(ports)})').classes('us-label us-muted mt-2')
+            with ui.column().classes('w-full gap-2'):
+                for p in ports:
+                    _detected_port_row(p, refresh)
 
 
 def _device_rows(devices, refresh, actions):
-    """Connected devices as dense rows, not cards.
-
-    An Operate surface is scanned, not admired: one line per device, state
-    legible at a glance, actions at the row's trailing edge. Callbacks arrive as
-    an explicit `actions` map rather than as closures, so this stays a plain
-    module-level function.
-
-    The caller must already be inside the target container -- NiceGUI binds ui.*
-    to the ambient context, not to a container passed in as an argument.
-    """
+    """Connected devices as dense rows, not cards."""
     ui.label('CONNECTED').classes('us-label us-muted')
     with ui.column().classes('w-full gap-2'):
         for device in devices:
@@ -479,11 +750,14 @@ def _device_rows(devices, refresh, actions):
             with ui.row().classes('us-row w-full items-center gap-4'):
                 ui.html(f'<span class="us-dot us-dot-{token}">')
                 with ui.column().classes('gap-0.5 flex-1 min-w-0'):
-                    with ui.row().classes('items-center gap-2'):
+                    with ui.row().classes('items-center gap-2 flex-wrap'):
                         ui.label(device.name or 'Unnamed').classes(
                             'us-subhead truncate')
                         ui.label(state_label).classes('us-micro').style(
                             f'color: {STATUS[token]}')
+                        ui.label(getattr(device, 'protocol', None) or 'serial').classes(
+                            'us-micro us-mono px-2 py-0.5 rounded'
+                        ).style('background: rgba(176,174,165,0.12)')
                     with ui.row().classes('items-baseline gap-3'):
                         ui.label(device.port).classes('us-mono us-muted')
                         ui.label(f'{device.baudrate:,} baud').classes(
@@ -491,7 +765,7 @@ def _device_rows(devices, refresh, actions):
                         if getattr(device, 'board_type', None):
                             ui.label(device.board_type).classes(
                                 'us-micro us-muted')
-                with ui.row().classes('items-center gap-2'):
+                with ui.row().classes('items-center gap-2 flex-wrap'):
                     if device.status == 'streaming':
                         _btn('Stop', 'us-btn-danger',
                              lambda d=device: actions['stop'](d))
@@ -505,6 +779,13 @@ def _device_rows(devices, refresh, actions):
                              lambda d=device: actions['reconnect'](d))
                         _btn('Start', 'us-btn-primary',
                              lambda d=device: actions['start'](d))
+                    if device.status in ('connected', 'streaming'):
+                        _btn('Disconnect', 'us-btn-ghost',
+                             lambda d=device: actions['disconnect'](d))
+                    _btn('Configure', 'us-btn-ghost',
+                         lambda d=device: actions['configure'](d))
+                    _btn('Delete', 'us-btn-ghost us-btn-danger',
+                         lambda d=device: actions['delete'](d))
 
 
 def _btn(text, cls, handler):
@@ -649,7 +930,7 @@ def _is_real(value):
 
 
 def _detected_port_row(port, refresh):
-    """One detected port, with a friendly name and a one-click add.
+    """One detected port, with baudrate/protocol selectors and a one-click add.
 
     This is the payoff of the actionable empty state: the user can go from
     nothing registered to a device that is ready to Start, in two clicks.
@@ -658,6 +939,9 @@ def _detected_port_row(port, refresh):
         else 'Serial port'
     description = port.get('description') if _is_real(port.get('description')) \
         else ''
+    proto_options = ['serial'] + [
+        d['id'] for d in protocol_manager.list_decoders()
+    ]
     with ui.row().classes('us-row w-full items-center gap-3'):
         ui.html(icon('devices', 18))
         with ui.column().classes('gap-0.5 flex-1 min-w-0'):
@@ -666,7 +950,19 @@ def _detected_port_row(port, refresh):
                 ui.label(board).classes('us-micro us-muted')
             if description:
                 ui.label(description).classes('us-micro us-muted truncate')
-        _btn('Add', 'us-btn-secondary', lambda p=port: _add_detected(p, refresh))
+        baud_sel = ui.select(
+            COMMON_BAUDRATES, value=115200, label='Baud',
+        ).props('dense outlined').classes('w-28')
+        proto_sel = ui.select(
+            proto_options, value='serial', label='Protocol',
+        ).props('dense outlined').classes('w-36')
+        _btn(
+            'Add',
+            'us-btn-secondary',
+            lambda p=port, b=baud_sel, pr=proto_sel: _add_detected(
+                p, refresh, baudrate=b.value, protocol=pr.value
+            ),
+        )
 
 
 async def _run_scan(scan_state, refresh):
@@ -688,8 +984,8 @@ async def _run_scan(scan_state, refresh):
     refresh()
 
 
-async def _add_detected(port, refresh):
-    """Register a detected port as a device, defaulting to 115200."""
+async def _add_detected(port, refresh, baudrate=115200, protocol='serial'):
+    """Register a detected port as a device, defaulting to 115200 / serial."""
     try:
         # Name it after the port, not the board guess. The backend reports
         # board_type="Unknown" for anything it cannot fingerprint, and "Unknown"
@@ -697,14 +993,17 @@ async def _add_detected(port, refresh):
         dev = await device_manager.add_device(DeviceCreate(
             name=port['port'],
             port=port['port'],
-            baudrate=115200,
+            baudrate=int(baudrate or 115200),
+            protocol=protocol or 'serial',
             board_type=port.get('board_type') if _is_real(
                 port.get('board_type')) else None,
             metadata={'description': port.get('description'),
                       'manufacturer': port.get('manufacturer')},
         ))
         ui.notify(
-            f"Added {port['port']} — press Start to connect it", type='positive')
+            f"Added {port['port']} ({dev.baudrate} baud, {dev.protocol}) — press Start to connect it",
+            type='positive',
+        )
         refresh()
     except Exception as e:
         ui.notify(f"Could not add {port['port']}: {e}", type='negative')
@@ -727,6 +1026,7 @@ def terminal_page():
     """
     global selected_device
 
+    selected_device = _resolve_selected_device()
     if not selected_device:
         needs_device(
             'No device selected',
@@ -742,8 +1042,28 @@ def terminal_page():
         'lines': _LINE_BUFFER['lines'], 'search': '', 'case_sensitive': False,
         'regex': False, 'match_count': 0, 'current_match': 0,
         'filter_level': 'all', 'filter_metric': '', 'follow': True,
-        'pending': 0, 'rendered': 0,
+        'pending': 0, 'rendered': 0, 'hex_mode': False,
+        'show_rf_controls': getattr(selected_device, 'protocol', None) == 'rf_sentinel_bin',
     }
+
+    # Seed initial lines from the active session so opening Terminal on an
+    # already-streaming device shows live frames immediately.
+    if not terminal_state['lines'] and selected_device.session_id:
+        sess = _get_session_data_sync(selected_device.session_id)
+        if sess and sess.get('packets'):
+            for pkt in sess['packets'][-500:]:
+                raw_ts = str(pkt.get('ts') or pkt.get('timestamp') or '')
+                ts_str = raw_ts[11:19] if len(raw_ts) >= 19 else datetime.utcnow().strftime('%H:%M:%S')
+                text = str(pkt.get('summary') or pkt.get('data') or pkt.get('raw') or '')
+                raw_hex = str(pkt.get('raw_hex') or '')
+                if text or raw_hex:
+                    up_t = text.upper()
+                    kind = (
+                        'error' if any(w in up_t for w in ('ERROR', 'FATAL', 'CRC ERR')) else
+                        'warn' if any(w in up_t for w in ('WARN', 'WARNING', 'DEAUTH_JAMMING', 'CONGESTION')) else
+                        'log'
+                    )
+                    terminal_state['lines'].append((ts_str, text or raw_hex, kind, raw_hex))
     command_history = []   # [{'cmd': str, 'timestamp': str}]
     macros = [{'name': 'Scan I2C', 'commands': ['AA', 'BB']}]
 
@@ -836,7 +1156,15 @@ def terminal_page():
 
     def _on_follow_change(e):
         """JS reports that the user scrolled away from, or back to, the tail."""
-        following = e.args[0] if getattr(e, 'args', None) else True
+        args = getattr(e, 'args', None)
+        if isinstance(args, (list, tuple)) and args:
+            following = args[0]
+        elif isinstance(args, dict):
+            following = args.get('following', True)
+        elif isinstance(args, bool):
+            following = args
+        else:
+            following = True
         terminal_state['follow'] = bool(following)
         if following:
             terminal_state['pending'] = 0
@@ -887,18 +1215,24 @@ def terminal_page():
         metric_filter = terminal_state['filter_metric'].strip().upper()
 
         matches = []
-        for i, (ts, line, line_type) in enumerate(terminal_state['lines']):
-            if not _passes_level(line, line_type, level):
+        for i, entry in enumerate(terminal_state['lines']):
+            if len(entry) >= 4:
+                ts, line, line_type, raw_hex = entry[0], entry[1], entry[2], entry[3]
+            else:
+                ts, line, line_type = entry[0], entry[1], entry[2]
+                raw_hex = ''
+            display_line = raw_hex if (terminal_state['hex_mode'] and raw_hex) else line
+            if not _passes_level(display_line, line_type, level):
                 continue
-            if metric_filter and metric_filter not in line.upper():
+            if metric_filter and metric_filter not in display_line.upper():
                 continue
             is_match = True
             if pattern == 'invalid':
                 is_match = False
             elif pattern is not None:
                 is_match = bool(pattern.search(
-                    line if terminal_state['case_sensitive'] else line.lower()))
-            matches.append((i, ts, line, line_type, is_match))
+                    display_line if terminal_state['case_sensitive'] else display_line.lower()))
+            matches.append((i, ts, display_line, line_type, is_match))
 
         match_indices = [k for k, m in enumerate(matches) if m and search]
         terminal_state['match_count'] = len(match_indices)
@@ -924,6 +1258,7 @@ def terminal_page():
         visible = matches[-MAX_PAINTED:]
         hidden = len(matches) - len(visible)
 
+        log_area.clear()
         with log_area:
             if hidden:
                 ui.label(
@@ -970,6 +1305,22 @@ def terminal_page():
     def toggle_regex():
         terminal_state['regex'] = not terminal_state['regex']
         _apply_search_filter()
+
+    def toggle_hex():
+        terminal_state['hex_mode'] = not terminal_state['hex_mode']
+        hex_btn.text = 'Hex: ON' if terminal_state['hex_mode'] else 'Hex'
+        _apply_search_filter()
+
+    def toggle_rf_strip():
+        terminal_state['show_rf_controls'] = not terminal_state['show_rf_controls']
+        rf_strip.set_visibility(terminal_state['show_rf_controls'])
+
+    async def _send_rf_cmd(payload: str):
+        ok = await device_manager.write(selected_device.id, payload.encode('utf-8'))
+        if ok:
+            ui.notify(f"Sent {payload.strip()}", type='positive', timeout=1500)
+        else:
+            ui.notify("Device not connected", type='warning')
 
     # ── Dialogs ──────────────────────────────────────────────────────────
     # Held on the state dict rather than closed over, so _rerender_macros() can
@@ -1070,6 +1421,19 @@ def terminal_page():
             level_select.bind_value(terminal_state, 'filter_level')
             _btn('Aa', 'us-btn-ghost', toggle_case)
             _btn('.*', 'us-btn-ghost', toggle_regex)
+            hex_btn = _btn('Hex', 'us-btn-ghost', toggle_hex)
+            _btn('RF Controls', 'us-btn-ghost', toggle_rf_strip)
+
+        rf_strip = ui.row().classes('us-toolbar w-full items-center gap-2 flex-wrap')
+        with rf_strip:
+            ui.label('RF Sentinel').classes('us-label us-muted')
+            _btn('HOP=1', 'us-btn-secondary', lambda: _send_rf_cmd('HOP=1\n'))
+            ch_select = ui.select(list(range(1, 14)), value=6, label='CH').classes('w-24 us-input').props('outlined dense')
+            _btn('Set CH', 'us-btn-secondary', lambda: _send_rf_cmd(f'CH={int(ch_select.value or 1)}\n'))
+            _btn('SYNTH=1', 'us-btn-secondary', lambda: _send_rf_cmd('SYNTH=1\n'))
+            _btn('SYNTH=0', 'us-btn-secondary', lambda: _send_rf_cmd('SYNTH=0\n'))
+            _btn('RST', 'us-btn-danger', lambda: _send_rf_cmd('RST\n'))
+        rf_strip.set_visibility(terminal_state['show_rf_controls'])
 
         with ui.row().classes('w-full items-center gap-2'):
             match_label = ui.label('0 lines').classes('us-caption us-muted flex-1')
@@ -1101,53 +1465,53 @@ def terminal_page():
     # coroutine raised RuntimeError before the first await, killing the stream
     # loop on its first tick and losing every notification it was meant to
     # deliver. The loop is handed the client instead of fetching it.
-    _charts_stream_client = ui.context.client
+    _terminal_client = ui.context.client
 
-    async def stream_loop(client=_charts_stream_client):
+    async def stream_loop(client=_terminal_client):
         if not selected_device:
             return
-        queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue()
 
-        async def on_data(device_id="", session_id="", line=""):
-            await queue.put(line)
+        async def on_data(dev_id="", sess_id="", line="", parsed=None):
+            try:
+                if log_area.is_deleted:
+                    return
+            except NameError:
+                pass
+            await queue.put(line if parsed is None else (line, parsed))
 
+        tap_token = _add_serial_listener(on_data, device_id=selected_device.id)
+        client.on_disconnect(lambda: _remove_serial_listener(tap_token))
         try:
-            await serial_reader.start_device(selected_device, "terminal", on_data)
-        except Exception as e:
-            _notify(client, f"Could not attach to the stream: {e}", type='negative')
-            return
-
-        try:
-            while True:
-                # An expired wait means the device had nothing to say for a
-                # second. That is the normal state of a sensor that reports
-                # every few seconds, so it must NOT end the loop.
-                #
-                # This used to be `except Exception` around the whole while,
-                # and asyncio.TimeoutError is a subclass of Exception. A quiet
-                # device therefore killed its own stream, and because the
-                # handler then called ui.notify() from a slot-less task, the
-                # RuntimeError that followed was swallowed too. A working board
-                # that simply had nothing to report looked exactly like a dead
-                # one, with no message at all.
+            while not log_area.is_deleted:
                 try:
-                    line = await asyncio.wait_for(queue.get(), timeout=1)
+                    item = await asyncio.wait_for(queue.get(), timeout=1.0)
                 except asyncio.TimeoutError:
                     continue
-                terminal_state['lines'].append((
-                    datetime.utcnow().strftime('%H:%M:%S'), line, _classify(line)))
-                # Keep the buffer bounded; the painted window is capped anyway.
-                del terminal_state['lines'][:-5000]
+                if log_area.is_deleted:
+                    break
+                data, parsed = item if isinstance(item, tuple) and len(item) == 2 else (item, None)
+                raw_bytes = getattr(data, 'raw_bytes', None)
+                raw_hex = (
+                    raw_bytes.hex(' ').upper()
+                    if raw_bytes
+                    else str(data).encode('utf-8', errors='replace').hex(' ').upper()
+                )
+                summary = _format_parsed_summary(parsed, data)
+                ts_now = datetime.utcnow().strftime('%H:%M:%S')
+                if not terminal_state['lines'] or terminal_state['lines'][-1][1] != summary:
+                    terminal_state['lines'].append((
+                        ts_now, summary, _classify(summary), raw_hex))
+                    del terminal_state['lines'][:-5000]
                 _apply_search_filter()
         except asyncio.CancelledError:
             raise
         except Exception:
-            # A read loop that dies silently looks identical to a device that
-            # stopped talking, which is the single most confusing failure a
-            # serial tool can have. This arm is now for real faults only.
             logger.exception("terminal stream loop for %s failed",
                              selected_device.id)
             _notify(client, "Stream stopped unexpectedly", type='negative')
+        finally:
+            _remove_serial_listener(tap_token)
 
     asyncio.create_task(stream_loop())
 
@@ -1208,6 +1572,7 @@ def charts_page():
     """
     global selected_device
 
+    selected_device = _resolve_selected_device()
     if not selected_device:
         needs_device(
             'No device selected',
@@ -1252,11 +1617,28 @@ def charts_page():
         dashboard_state['edit_mode'] = not dashboard_state['edit_mode']
         refresh_dashboard()
 
+    def _toggle_pin(name, pinned):
+        if pinned:
+            dashboard_state['pinned'].discard(name)
+        else:
+            dashboard_state['pinned'].add(name)
+        refresh_dashboard()
+
+    def _hide_series(name):
+        dashboard_state['hidden'].add(name)
+        refresh_dashboard()
+
+    def _unhide_all():
+        dashboard_state['hidden'].clear()
+        refresh_dashboard()
+
     # ── Rendering helpers ────────────────────────────────────────────────
-    def _fmt(v):
+    def _fmt(v, unit=None, name=None):
         """Format a value without lying about precision."""
         if v is None:
             return '—'
+        if unit in ('count', 'class') or name == 'predicted_class':
+            return f'{int(round(v)):,}'
         av = abs(v)
         if av >= 1000:
             return f'{v:,.0f}'
@@ -1265,6 +1647,10 @@ def charts_page():
         if av >= 1:
             return f'{v:.2f}'
         return f'{v:.3f}'
+
+    def _status_badge_info():
+        token, label = _device_state(selected_device)
+        return token, label.lower()
 
     # ── UI ───────────────────────────────────────────────────────────────
     with ui.column().classes('w-full gap-4'):
@@ -1275,8 +1661,9 @@ def charts_page():
                     ui.label(selected_device.name or selected_device.port).classes(
                         'us-mono us-muted')
                     ui.label('·').classes('us-muted')
-                    ui.label('live').classes('us-micro').style(
-                        f'color: {STATUS["live"]}')
+                    _init_tok, _init_lbl = _status_badge_info()
+                    status_badge = ui.label(_init_lbl).classes('us-micro').style(
+                        f'color: {STATUS[_init_tok]}')
             with ui.row().classes('items-center gap-2'):
                 _btn('Edit', 'us-btn-ghost', toggle_edit)
                 _btn('Add series', 'us-btn-primary',
@@ -1287,6 +1674,12 @@ def charts_page():
         dashboard_container = ui.column().classes('w-full gap-5')
 
     def refresh_dashboard():
+        if dashboard_container.is_deleted:
+            return
+        tok, lbl = _status_badge_info()
+        status_badge.set_text(lbl)
+        status_badge.style(f'color: {STATUS[tok]}')
+
         dashboard_container.clear()
         groups = available_metrics()
         widgets = dashboard_state['widgets']
@@ -1297,16 +1690,56 @@ def charts_page():
                 _charts_empty(available_metrics)
                 return
 
-            # At-a-glance header: how many metrics, across how many axes, and
-            # is anything actually moving. A pill per metric here would just
-            # duplicate the rows below it, which already carry value, unit,
-            # sparkline and trend.
-            total_series = sum(len(s) for s in groups.values())
             latest_by_name = {name: last
                               for series in groups.values()
                               for name, _v, last in series}
+
+            # ── RF Sentinel Live Cockpit banner ──────────────────────────
+            rf_keys = {'predicted_class', 'confidence', 'inference_us', 'dma_drops',
+                       'noise_floor_dbm', 'adc_rms', 'rssi_mean_dbm'}
+            if any(k in latest_by_name for k in rf_keys):
+                cls_val = int(round(latest_by_name.get('predicted_class', 0)))
+                cls_map = {
+                    0: ('NORMAL', 'live'),
+                    1: ('CONGESTION', 'warn'),
+                    2: ('DEAUTH_JAMMING', 'error'),
+                }
+                cls_label, cls_tok = cls_map.get(cls_val, (f'CLASS_{cls_val}', 'info'))
+                conf_val = latest_by_name.get('confidence')
+                conf_str = (
+                    f'{(conf_val * 100 if conf_val <= 1.0 else conf_val):.1f}%'
+                    if conf_val is not None else '—'
+                )
+                nf_val = latest_by_name.get('noise_floor_dbm', latest_by_name.get('rssi_mean_dbm'))
+                adc_val = latest_by_name.get('adc_rms')
+                inf_val = latest_by_name.get('inference_us')
+                dma_val = latest_by_name.get('dma_drops')
+
+                with ui.row().classes('us-card w-full items-center gap-4 flex-wrap !p-4'):
+                    with ui.column().classes('gap-1'):
+                        ui.label('RF SENTINEL').classes('us-label us-muted')
+                        ui.label(cls_label).classes('us-subhead us-mono px-2.5 py-0.5 rounded').style(
+                            f'color: {STATUS[cls_tok]}; border: 1px solid {STATUS[cls_tok]}')
+                    for lbl_k, val_s in [
+                        ('confidence', conf_str),
+                        ('noise_floor_dbm', f'{nf_val:.1f} dBm' if nf_val is not None else '—'),
+                        ('adc_rms', f'{adc_val:.2f}' if adc_val is not None else '—'),
+                        ('inference_us', f'{int(round(inf_val)):,} µs' if inf_val is not None else '—'),
+                        ('dma_drops', f'{int(round(dma_val)):,}' if dma_val is not None else '—'),
+                    ]:
+                        with ui.column().classes('us-metric-pill !py-2'):
+                            ui.label(lbl_k).classes('us-micro us-muted')
+                            ui.label(val_s).classes('us-mono')
+
+            # At-a-glance header
+            visible_groups = {
+                u: [(n, v, l) for n, v, l in s if n not in dashboard_state['hidden']]
+                for u, s in groups.items()
+            }
+            visible_groups = {u: s for u, s in visible_groups.items() if s}
+            total_series = sum(len(s) for s in visible_groups.values())
             moving = []
-            for unit, series in groups.items():
+            for unit, series in visible_groups.items():
                 for name, vals, _last in series:
                     tr = _trend(vals)
                     if tr and tr[0] != 'flat':
@@ -1317,7 +1750,10 @@ def charts_page():
                     ui.label(f'{total_series}').classes('us-mono')
                 with ui.column().classes('us-metric-pill !py-2'):
                     ui.label('axes (by unit)').classes('us-micro us-muted')
-                    ui.label(f'{len(groups)}').classes('us-mono')
+                    ui.label(f'{len(visible_groups)}').classes('us-mono')
+                if dashboard_state['hidden']:
+                    _btn(f"Show {len(dashboard_state['hidden'])} hidden",
+                         'us-btn-ghost', _unhide_all)
                 if moving:
                     with ui.column().classes('us-metric-pill !py-2 flex-1 min-w-0'):
                         ui.label('in motion').classes('us-micro us-muted')
@@ -1327,7 +1763,7 @@ def charts_page():
                                     ui.label(tr[1]).classes('us-trend').style(
                                         f'color: {STATUS["live" if tr[0] == "up" else "info"]}')
                                     ui.label(f'{name}').classes('us-micro us-muted truncate')
-                                    ui.label(_fmt(latest_by_name[name])).classes(
+                                    ui.label(_fmt(latest_by_name[name], unit=unit, name=name)).classes(
                                         'us-micro us-mono')
                                     if unit != '—':
                                         ui.label(unit).classes('us-micro us-muted')
@@ -1338,12 +1774,9 @@ def charts_page():
 
             # One block per unit. This is the fix: a Y axis only ever holds
             # series measured the same way.
-            for unit, series in groups.items():
+            for unit, series in visible_groups.items():
                 with ui.column().classes('w-full gap-2'):
                     with ui.row().classes('items-center gap-2'):
-                        # The symbol is shown verbatim (see .us-unit) but never
-                        # alone: a bare "dBm" in a heading is ambiguous, so the
-                        # count of series on this axis goes with it.
                         ui.label(unit).classes('us-unit')
                         ui.label(
                             'no unit reported — scale is relative only'
@@ -1357,7 +1790,7 @@ def charts_page():
 
             if widgets:
                 ui.label('PINNED').classes('us-label us-muted mt-2')
-                with ui.row().classes('w-full gap-3'):
+                with ui.row().classes('w-full gap-3 flex-wrap'):
                     for widget in widgets:
                         _render_widget(widget)
 
@@ -1371,7 +1804,7 @@ def charts_page():
                         ui.label('pinned').classes('us-micro').style(
                             f'color: {ACCENT["text"]}')
                 with ui.row().classes('items-baseline gap-2'):
-                    ui.label(_fmt(last)).classes('us-mono')
+                    ui.label(_fmt(last, unit=unit, name=name)).classes('us-mono')
                     if unit != '—':
                         ui.label(unit).classes('us-micro us-muted')
             spark = _sparkline(vals, unit)
@@ -1385,13 +1818,9 @@ def charts_page():
                 _btn('Unpin' if pinned else 'Pin',
                      'us-btn-ghost',
                      lambda n=name, p=pinned: _toggle_pin(n, p))
-
-    def _toggle_pin(name, pinned):
-        if pinned:
-            dashboard_state['pinned'].discard(name)
-        else:
-            dashboard_state['pinned'].add(name)
-        refresh_dashboard()
+                _btn('Hide',
+                     'us-btn-ghost',
+                     lambda n=name: _hide_series(n))
 
     def _charts_empty(_getter):
         """A screen that waits on data says what it is waiting for."""
@@ -1420,11 +1849,11 @@ def charts_page():
             ui.label(
                 'Pinned series keep a fixed history of their own, independent '
                 'of the live view.').classes('us-micro us-muted')
-            options = [(f'{name} ({unit})', name)
+            options = {name: f'{name} ({unit})'
                        for unit, series in groups.items()
-                       for name, _v, _l in series]
+                       for name, _v, _l in series}
             metric_select = ui.select(
-                options, value=options[0][1] if options else None,
+                options, value=next(iter(options), None),
                 label='Metric').classes('w-full')
             type_select = ui.select(
                 ['Metric Card', 'Line Chart', 'Gauge'], value='Metric Card'
@@ -1516,6 +1945,8 @@ def charts_page():
         # the notify call was meant to warn about.
         while True:
             await asyncio.sleep(2)
+            if dashboard_container.is_deleted:
+                return
             try:
                 latest = telemetry_engine.get_latest_values(selected_device.id)
                 for widget in dashboard_state['widgets']:
@@ -1529,6 +1960,8 @@ def charts_page():
                 logger.exception('charts refresh loop failed')
                 _notify(client, 'Chart refresh failed', type='negative')
                 return
+
+    _bind_charts_page('show_add_widget_dialog', _show_add_widget_dialog_impl)
 
     asyncio.create_task(dashboard_refresh_loop(_charts_client))
     refresh_dashboard()
@@ -1789,11 +2222,34 @@ def alerts_page():
 
     # ── New rule dialog ──────────────────────────────────────────────────
     def _show_add_rule_dialog_impl():
+        active_metrics: list[str] = []
+        seen_m: set[str] = set()
+        for dev in device_manager.get_all_devices():
+            for m_name in (telemetry_engine.get_all_metrics(dev.id) or {}):
+                if m_name not in seen_m:
+                    seen_m.add(m_name)
+                    active_metrics.append(m_name)
+        if selected_device is not None:
+            for m_name in (telemetry_engine.get_all_metrics(selected_device.id) or {}):
+                if m_name not in seen_m:
+                    seen_m.add(m_name)
+                    active_metrics.append(m_name)
+
         dialog = ui.dialog()
         with dialog, ui.column().classes('us-dialog w-[460px]'):
             ui.label('New alert rule').classes('us-subhead')
             name_input = ui.input('Name', value='').classes('w-full')
-            metric_input = ui.input('Metric', value='TEMP').classes('w-full')
+            metric_input = ui.input(
+                'Metric', value=active_metrics[0] if active_metrics else 'TEMP'
+            ).classes('w-full')
+            if active_metrics:
+                metric_suggest = ui.select(
+                    sorted(active_metrics),
+                    value=active_metrics[0],
+                    label='Active metrics (click to fill)',
+                ).classes('w-full').props('dense outlined')
+                metric_suggest.on_value_change(
+                    lambda e: setattr(metric_input, 'value', e.value or metric_input.value))
             condition = ui.select(['>', '<', '>=', '<=', '=='], value='>').classes(
                 'w-full')
             threshold = ui.input('Threshold', value='80').classes('w-full')
@@ -1870,6 +2326,7 @@ def alerts_page():
 
     _bind_alerts_page('show_add_rule_dialog', _show_add_rule_dialog_impl)
     _bind_alerts_page('toggle_acked', _toggle_acked_impl)
+    _bind_alerts_page('ack_all', _ack_all_impl)
 
     asyncio.create_task(check_new_alerts(_alerts_client))
     refresh_alerts()
@@ -2288,15 +2745,17 @@ def session_detail_page():
                     _render_packets(readout, packets, 0)
 
                     async def tick():
-                        while True:
-                            await asyncio.sleep(0.25)
+                        while not readout.is_deleted:
+                            await asyncio.sleep(0.25 / max(state['speed'], 0.1))
+                            if readout.is_deleted:
+                                break
                             if not state['playing']:
                                 continue
                             nxt = state['index'] + 1
                             if nxt >= len(packets):
                                 state['playing'] = False
                                 _paint_transport()
-                                break
+                                continue
                             state['index'] = nxt
                             progress.value = nxt
                             readout.clear()
@@ -2429,7 +2888,14 @@ def _render_packets(host, packets, upto):
         with ui.column().classes('us-log w-full'):
             for p in shown:
                 ts = (p.get('ts') or p.get('timestamp') or '')[:19]
-                text = p.get('data') or p.get('line') or p.get('raw') or str(p)
+                text = (
+                    p.get('summary')
+                    or p.get('data')
+                    or p.get('line')
+                    or p.get('raw')
+                    or p.get('raw_hex')
+                    or str(p)
+                )
                 _log_line(f'{ts[11:]}  {text}' if ts else str(text),
                           p.get('level') or '')
 
@@ -3006,6 +3472,26 @@ def mqtt_page():
                                              lambda p=profile, t=topic:
                                                  unsubscribe_topic(p, t))
 
+                    connected_for_sub = [p for p in profiles if p.connected]
+                    if connected_for_sub:
+                        state.setdefault('sub_profile', connected_for_sub[0].id)
+                        if state['sub_profile'] not in {p.id for p in connected_for_sub}:
+                            state['sub_profile'] = connected_for_sub[0].id
+                        with ui.row().classes('w-full gap-2 items-end flex-wrap pt-2'):
+                            ui.select(
+                                {p.id: p.name for p in connected_for_sub},
+                                label='Connection',
+                                value=state['sub_profile'],
+                                on_change=lambda e: state.__setitem__('sub_profile', e.value),
+                            ).props('dense outlined').classes('min-w-[160px]')
+                            sub_topic = ui.input(
+                                'Topic', placeholder='uartscope/#'
+                            ).props('dense outlined').classes('min-w-[220px] flex-1')
+                            _btn('Subscribe', 'us-btn-secondary',
+                                 lambda: do_subscribe(
+                                     state.get('sub_profile'),
+                                     sub_topic.value or ''))
+
             # ── Publish ─────────────────────────────────────────────────
             connected = [p for p in profiles if p.connected]
             with ui.column().classes('us-panel gap-3 !p-4'):
@@ -3127,23 +3613,22 @@ def mqtt_page():
         refresh_mqtt()
 
     def show_add_broker_dialog():
-        name = ui.input('Name', value='Broker').classes('w-full').props('outlined dense')
-        broker = ui.input('Broker', value='localhost').classes('w-full').props('outlined dense')
-        port = ui.input('Port', value='1883').classes('w-full').props('outlined dense')
-        topic_prefix = ui.input('Topic prefix', value='uartscope').classes('w-full').props('outlined dense')
-        username = ui.input('Username (optional)').classes('w-full').props('outlined dense')
-        password = ui.input('Password (optional)').classes('w-full').props('outlined dense').props('type=password')
-        with ui.dialog() as dialog, ui.card().classes('w-[420px] gap-2'):
+        with ui.dialog() as dialog, ui.column().classes('us-dialog w-[420px] gap-2'):
             ui.label('Add broker').classes('us-title')
-            for field in (name, broker, port, topic_prefix, username, password):
-                field.classes('w-full')
+            name = ui.input('Name', value='Broker').classes('w-full us-input').props('outlined dense')
+            broker = ui.input('Broker', value='localhost').classes('w-full us-input').props('outlined dense')
+            port = ui.input('Port', value='1883').classes('w-full us-input').props('outlined dense')
+            topic_prefix = ui.input('Topic prefix', value='uartscope').classes('w-full us-input').props('outlined dense')
+            username = ui.input('Username (optional)').classes('w-full us-input').props('outlined dense')
+            password = ui.input('Password (optional)').classes('w-full us-input').props('outlined dense').props('type=password')
             with ui.row().classes('w-full justify-end gap-2 mt-2'):
                 _btn('Cancel', 'us-btn-ghost', dialog.close)
                 _btn('Add', 'us-btn-primary', lambda: add_broker(
                     name.value, broker.value, port.value,
-                    topic_prefix.value, username.value, password.value))
+                    topic_prefix.value, username.value, password.value, dialog))
+        dialog.open()
 
-    def add_broker(name, broker, port, topic_prefix, username, password):
+    def add_broker(name, broker, port, topic_prefix, username, password, dialog=None):
         from app.core.mqtt_client import MQTTConnectionProfile
         try:
             port_num = int(port)
@@ -3159,6 +3644,8 @@ def mqtt_page():
             username=username or None, password=password or None,
         )
         mqtt_manager.add_profile(profile)
+        if dialog is not None:
+            dialog.close()
         ui.notify(f"Broker '{profile.name}' added", type='positive')
         refresh_mqtt()
 
@@ -3184,6 +3671,21 @@ def mqtt_page():
     async def unsubscribe_topic(profile, topic):
         await mqtt_manager.unsubscribe(profile.id, topic)
         refresh_mqtt()
+
+    async def do_subscribe(profile_id, topic):
+        topic = (topic or '').strip()
+        if not profile_id:
+            ui.notify('No connected broker selected', type='negative')
+            return
+        if not topic:
+            ui.notify('Enter a topic to subscribe to', type='warning')
+            return
+        success = await mqtt_manager.subscribe(profile_id, topic)
+        if success:
+            ui.notify(f"Subscribed to '{topic}'", type='positive')
+            refresh_mqtt()
+        else:
+            ui.notify(f"Subscribe to '{topic}' failed", type='negative')
 
     async def do_publish(profile_id, topic, payload):
         if not profile_id:
@@ -3251,22 +3753,22 @@ def marketplace_page():
 
     with ui.column().classes('w-full gap-4'):
         # Header
-        with ui.row().classes('w-full items-center justify-between mb-3'):
-            with ui.column():
-                ui.label('Plugin Marketplace').classes('text-white font-medium text-lg')
-                ui.label('Install community protocol decoders').classes('text-[#52525b] text-sm')
-            with ui.row().classes('gap-2 mt-1'):
-                ui.label(f"{len(registry.list_installed())} installed").classes('text-[#22c55e] text-xs font-mono')
+        with ui.row().classes('w-full items-center justify-between mb-2'):
+            with ui.column().classes('gap-1'):
+                ui.label('Plugin Marketplace').classes('us-title')
+                ui.label('Install community protocol decoders').classes('us-caption us-muted')
+            with ui.row().classes('gap-2 items-center'):
+                ui.label(f"{len(registry.list_installed())} installed").classes('us-micro us-mono us-live')
 
         if registry_error:
-            with ui.card().classes('w-full p-4').style('background: rgba(229,72,77,0.06); border: 1px solid rgba(229,72,77,0.25)'):
-                ui.label('Registry unavailable').classes('text-[#ef4444] text-sm font-medium')
-                ui.label(registry_error).classes('text-[#a1a1aa] text-xs mt-1')
+            with ui.column().classes('us-card w-full gap-1 !p-4').style(f'border-left: 2px solid {STATUS["error"]}'):
+                ui.label('Registry unavailable').classes('us-subhead us-error')
+                ui.label(registry_error).classes('us-micro us-muted')
 
         # What installing actually does, stated once rather than hidden in a
         # dialog nobody reads.
-        with ui.card().classes('w-full p-3').style('background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.06)'):
-            ui.label('Before you install').classes('text-[#e4e4e7] text-xs font-medium')
+        with ui.column().classes('us-panel w-full gap-1 !p-3 us-line'):
+            ui.label('Before you install').classes('us-caption')
             ui.label(
                 'A plugin is Python that runs inside this process and is called on '
                 'live traffic. It is not sandboxed. Installs are off by default, a '
@@ -3274,34 +3776,32 @@ def marketplace_page():
                 'process modules before they run, and each registry entry pins a '
                 'SHA-256 that is re-checked on every start. That is a seatbelt, not '
                 'a sandbox — install only decoders whose source you have read.'
-            ).classes('text-[#71717a] text-xs mt-1 leading-relaxed')
+            ).classes('us-micro us-muted leading-relaxed')
 
         # Search bar
-        search_input = ui.input('Search plugins...', placeholder='Search by name, tag, or description').classes('w-full').props('outlined dense').style('color: #e4e4e7')
+        search_input = ui.input('Search plugins...', placeholder='Search by name, tag, or description').classes('w-full us-input').props('outlined dense')
         search_input.on_value_change(lambda _event: refresh_catalog())
 
         # Installed section
         installed_now = registry.list_installed()
         if installed_now:
-            with ui.card().classes('w-full p-4').style('background: rgba(255,255,255,0.02); border: 1px solid rgba(39,166,68,0.2)'):
-                ui.label('Installed').classes('text-white font-medium mb-3')
-                with ui.column().classes('w-full gap-3 p-6 max-w-[1400px] mx-auto'):
+            with ui.column().classes('us-card w-full gap-3 !p-4'):
+                ui.label('Installed').classes('us-subhead')
+                with ui.column().classes('w-full gap-2'):
                     for plugin in installed_now:
-                        with ui.row().classes('w-full items-center justify-between p-2 rounded-lg').style('background: rgba(255,255,255,0.01)'):
+                        with ui.row().classes('us-row w-full items-center justify-between'):
                             with ui.row().classes('items-center gap-2'):
-                                ui.label('📦').classes('text-sm')
+                                ui.html(icon('decoder', 16))
                                 with ui.column().classes('gap-0'):
-                                    ui.label(plugin.name).classes('text-[#e4e4e7] text-sm font-medium')
-                                    ui.label(f"v{plugin.version} · {plugin.author}").classes('text-[#52525b] text-xs')
-                            with ui.row().classes('gap-2 mt-1'):
-                                ui.label('Active').classes('text-[#22c55e] text-xs')
-                                # See the Install button above: the event
-                                # arrives positionally, so the plugin id is
-                                # bound to a keyword-only parameter.
-                                ui.button('Uninstall', on_click=lambda _pid=plugin.plugin_id: uninstall_plugin(_pid)).classes('bg-[rgba(229,72,77,0.1)] text-[#ef4444] px-2 py-0.5 text-xs rounded')
+                                    ui.label(plugin.name).classes('us-body')
+                                    ui.label(f"v{plugin.version} · {plugin.author}").classes('us-micro us-muted')
+                            with ui.row().classes('gap-2 items-center'):
+                                ui.label('Active').classes('us-micro us-live')
+                                _btn('Uninstall', 'us-btn-danger',
+                                     lambda _pid=plugin.plugin_id: uninstall_plugin(_pid))
 
         # Catalog grid
-        catalog_container = ui.column().classes('w-full gap-4 p-6 max-w-[1400px] mx-auto')
+        catalog_container = ui.column().classes('w-full gap-3')
 
     def refresh_catalog():
         query = (search_input.value or '').lower().strip()
@@ -3317,43 +3817,34 @@ def marketplace_page():
 
         if registry_error:
             with catalog_container:
-                with ui.card().classes('w-full p-12 text-center').style('background: #16181d; border-left: 2px solid #5c8af0'):
-                    ui.label('📡').classes('text-3xl mb-2')
-                    ui.label('No registry to browse').classes('text-[#e4e4e7] font-medium')
-                    ui.label(registry_error).classes('text-[#52525b] text-sm')
+                with ui.column().classes('us-empty w-full'):
+                    ui.label('No registry to browse').classes('us-subhead')
+                    ui.label(registry_error).classes('us-body us-muted')
         elif not filtered:
             with catalog_container:
-                with ui.card().classes('w-full p-12 text-center').style('background: #16181d; border-left: 2px solid #5c8af0'):
-                    ui.label('🔍').classes('text-3xl mb-2')
-                    ui.label('No plugins found').classes('text-[#e4e4e7] font-medium')
-                    ui.label('Try a different search term').classes('text-[#52525b] text-sm')
+                with ui.column().classes('us-empty w-full'):
+                    ui.label('No plugins found').classes('us-subhead')
+                    ui.label('Try a different search term').classes('us-body us-muted')
         else:
             with catalog_container:
                 for plugin in filtered:
-                    with ui.card().classes('w-full p-4').style('background: #16181d; border-left: 2px solid #5c8af0'):
-                        with ui.row().classes('w-full items-start justify-between'):
+                    with ui.column().classes('us-card w-full gap-2 !p-4').style(f'border-left: 2px solid {STATUS["info"]}'):
+                        with ui.row().classes('w-full items-start justify-between gap-3'):
                             with ui.column().classes('gap-1 flex-1'):
                                 with ui.row().classes('items-center gap-2'):
-                                    ui.label(plugin.get('name') or plugin['id']).classes('text-white font-medium text-sm')
-                                    ui.label(f"v{plugin.get('version', '0.0.0')}").classes('text-[#52525b] text-xs font-mono')
-                                ui.label(plugin.get('description') or '').classes('text-[#71717a] text-xs leading-relaxed')
-                                with ui.row().classes('gap-1 mt-1'):
+                                    ui.label(plugin.get('name') or plugin['id']).classes('us-subhead')
+                                    ui.label(f"v{plugin.get('version', '0.0.0')}").classes('us-micro us-mono us-muted')
+                                ui.label(plugin.get('description') or '').classes('us-micro us-muted leading-relaxed')
+                                with ui.row().classes('gap-1 mt-1 flex-wrap'):
                                     for tag in (plugin.get('tags') or []):
-                                        ui.label(tag).classes('text-[#5c8af0] text-[10px] bg-[rgba(113,112,255,0.1)] px-1.5 py-0.5 rounded')
-                                # No download count: this registry serves no
-                                # telemetry, so any number here would be invented.
-                                ui.label(f"by {plugin.get('author', 'unknown')}").classes('text-[#52525b] text-[10px] mt-1')
+                                        ui.label(tag).classes('us-micro us-info us-panel px-1.5 py-0.5 rounded')
+                                ui.label(f"by {plugin.get('author', 'unknown')}").classes('us-micro us-muted mt-1')
                             with ui.column().classes('gap-2 items-end'):
                                 if plugin.get('installed'):
-                                    ui.label('✅ Installed').classes('text-[#22c55e] text-xs')
+                                    ui.label('Installed').classes('us-micro us-live')
                                 else:
-                                    # NiceGUI passes the click event as a
-                                    # positional argument, so a `lambda p=<id>`
-                                    # default would be overwritten by the event
-                                    # and the id lost. The id is captured in a
-                                    # keyword-only parameter, which the event
-                                    # cannot fill.
-                                    ui.button('Install', on_click=lambda _pid=plugin['id']: install_plugin(_pid)).classes('bg-[#5c6fd0] text-white px-3 py-1 text-xs rounded-lg')
+                                    _btn('Install', 'us-btn-primary',
+                                         lambda _pid=plugin['id']: install_plugin(_pid))
 
     async def install_plugin(plugin_id):
         """Install for real, and report exactly what happened.
@@ -3410,36 +3901,38 @@ def decoder_page():
     global selected_device
 
     _bind_decoder_page, _late_decoder_page = _late_bindings()
-
-    if selected_device is None:
-        needs_device(
-            'No device selected',
-            'Pick a device to decode its traffic, or paste bytes below to '
-            'decode a single frame.')
-        return
+    selected_device = _resolve_selected_device()
 
     decoders = protocol_manager.list_decoders()
     dbc = {'loaded': False, 'messages': 0, 'signals': 0}
-    live = {'on': False, 'decoded': 0, 'undecoded': 0, 'last': None}
+    live = {'on': False, 'decoded': 0, 'undecoded': 0, 'last': None, 'tap_token': None}
 
     with ui.column().classes('w-full gap-4'):
 
         # ── Live decode ───────────────────────────────────────────────────
-        with ui.column().classes('us-row w-full items-center gap-3 flex-wrap'):
+        with ui.row().classes('us-row w-full items-center gap-3 flex-wrap'):
             ui.html(icon('decoder', 18, 'us-brand-mark'))
             with ui.column().classes('flex-1 min-w-0 gap-0.5'):
                 ui.label('Decode the live stream').classes('us-subhead')
-                live_hint = ui.label(
-                    f'Every line from {selected_device.name or "this device"} '
-                    f'will be decoded as it arrives.').classes(
-                    'us-micro us-muted')
-            _btn('Start live decode', 'us-btn-primary',
-                 _late_decoder_page('toggle_live'))
+                if selected_device is not None:
+                    live_hint = ui.label(
+                        f'Every frame from {selected_device.name or selected_device.port} '
+                        f'will be decoded as it arrives.').classes('us-micro us-muted')
+                else:
+                    live_hint = ui.label(
+                        'No device selected — connect a device on Devices for live decode, '
+                        'or decode a single frame below.').classes('us-micro us-muted')
+            if selected_device is not None:
+                live_btn = _btn('Start live decode', 'us-btn-primary',
+                                _late_decoder_page('toggle_live'))
+            else:
+                live_btn = None
+                _btn('Go to Devices', 'us-btn-secondary', _goto_devices)
 
         live_status = ui.label('').classes('us-micro us-muted')
 
         # ── Single frame ──────────────────────────────────────────────────
-        with ui.column().classes('us-row w-full items-end gap-3 flex-wrap'):
+        with ui.row().classes('us-row w-full items-end gap-3 flex-wrap'):
             protocol = ui.select(
                 ['auto'] + [p['id'] for p in decoders],
                 value='auto', label='Protocol',
@@ -3447,6 +3940,8 @@ def decoder_page():
             raw_input = ui.input(
                 'Hex', placeholder='010300010001840A').classes(
                 'flex-1 us-input us-mono').props('outlined dense')
+            _btn('RF Sentinel v1', 'us-btn-ghost',
+                 _late_decoder_page('load_rf_sample'))
             _btn('Decode', 'us-btn-secondary',
                  lambda: _decode_frame(raw_input.value, protocol.value))
 
@@ -3579,65 +4074,99 @@ def decoder_page():
                         f"color: {STATUS['error']}")
                     ui.label(detail).classes('us-body us-muted')
 
+        def _load_rf_sample_impl():
+            dec = protocol_manager.get_decoder('rf_sentinel_bin')
+            if dec is not None:
+                sample_bytes = dec.encode(
+                    timestamp_ms=123456,
+                    channel=6,
+                    predicted_class=2,
+                    confidence=0.94,
+                    flags={'synthetic': False, 'dma_active': True, 'anomaly_alert': True},
+                    rssi_mean_dbm=-48.5,
+                    rssi_std_db=3.2,
+                    pkt_rate_hz=840,
+                    mgmt_pct=68.5,
+                    deauth_count=42,
+                    inference_us=185,
+                    dma_drops=0,
+                    class_probs=[0.02, 0.04, 0.94],
+                )
+                raw_input.value = sample_bytes.hex(' ').upper()
+                protocol.value = 'rf_sentinel_bin'
+            else:
+                raw_input.value = 'AA 55 01 01 1B 40 E2 01 00 06 02 F0 06 0C ED 40 01 48 03 C2 1A 2A 00 B9 00 00 00 05 0A F0 00 00 00 00'
+                protocol.value = 'auto'
+            _decode_frame(raw_input.value, protocol.value)
+
         # ── Live mode ─────────────────────────────────────────────────────
+        _decoder_client = ui.context.client
+
+        def _stop_live_tap():
+            tok = live.get('tap_token')
+            if tok is not None:
+                _remove_serial_listener(tok)
+                live['tap_token'] = None
+
+        _decoder_client.on_disconnect(_stop_live_tap)
+
         def _toggle_live_impl():
+            if selected_device is None:
+                return
             live['on'] = not live['on']
+            if live_btn is not None:
+                live_btn.text = 'Stop live decode' if live['on'] else 'Start live decode'
             if live['on']:
                 _start_live()
             else:
+                _stop_live_tap()
                 live_hint.text = (
-                    f'Every line from '
-                    f'{selected_device.name or "this device"} will be decoded '
+                    f'Every frame from '
+                    f'{selected_device.name or selected_device.port} will be decoded '
                     f'as it arrives.')
                 live_status.text = 'Stopped'
-                _late_decoder_page('stop_live')
 
         def _start_live():
-            async def watch():
-                # _LINE_BUFFER is module level; terminal_state was a local
-                # of terminal_page() and raised NameError from here.
-                seen = 0
-                while live['on']:
-                    await asyncio.sleep(1.0)
-                    lines = _LINE_BUFFER['lines']
-                    new = lines[seen:]
-                    seen = len(lines)
-                    for entry in new:
-                        # lines are (timestamp, text, kind)
-                        _decode_live_line(
-                            entry[1] if len(entry) > 1 else str(entry))
-                live_status.text = 'Stopped'
+            _stop_live_tap()
 
-            asyncio.create_task(watch())
-            live_hint.text = 'Decoding incoming lines in place.'
+            async def _on_decoder_tap(dev_id="", sess_id="", data="", parsed=None):
+                if not live['on'] or result.is_deleted:
+                    _stop_live_tap()
+                    return
+                raw_bytes = getattr(data, 'raw_bytes', None)
+                if raw_bytes is None:
+                    raw_bytes = (
+                        bytes(data) if isinstance(data, (bytes, bytearray))
+                        else str(data).encode('utf-8', errors='replace')
+                    )
+                _decode_live_bytes(raw_bytes, repr_text=str(data))
+
+            live['tap_token'] = _add_serial_listener(
+                _on_decoder_tap,
+                device_id=selected_device.id if selected_device else None,
+            )
+            live_hint.text = 'Decoding incoming frames in place.'
             live_status.text = 'Live'
 
-        def _decode_live_line(text):
-            """Decode one line, and be honest when it is not decodable.
-
-            Most serial traffic is plain text, which decodes trivially; the
-            value here is in the framing (raw vs structured) and in not
-            pretending an undecodable line was a protocol failure.
-            """
+        def _decode_live_bytes(raw_bytes: bytes, repr_text: str = ''):
+            """Decode one live frame from raw_bytes."""
             live['decoded'] += 1
-            hexed = text.encode('utf-8', errors='replace').hex().upper()
-            decoder = protocol_manager.auto_detect(text.encode(
-                'utf-8', errors='replace'))
+            hexed = raw_bytes.hex(' ').upper()
+            text_label = hexed if len(raw_bytes) > 0 and any(b < 0x20 or b > 0x7E for b in raw_bytes) else (repr_text or hexed)
+            decoder = protocol_manager.auto_detect(raw_bytes)
             if decoder is None:
                 live['undecoded'] += 1
-                live['last'] = text
-                _paint_live(text, hexed, None, decoded=False)
+                live['last'] = text_label
+                _paint_live(text_label, hexed, None, decoded=False)
             else:
                 try:
-                    decoded = protocol_manager.decode(
-                        decoder.protocol_id, text.encode('utf-8',
-                                                          errors='replace'))
+                    decoded = protocol_manager.decode(decoder.protocol_id, raw_bytes)
                 except Exception:
                     live['undecoded'] += 1
-                    _paint_live(text, hexed, None, decoded=False)
+                    _paint_live(text_label, hexed, None, decoded=False)
                     return
-                live['last'] = text
-                _paint_live(text, hexed, decoder.protocol_id, decoded=True,
+                live['last'] = text_label
+                _paint_live(text_label, hexed, decoder.protocol_id, decoded=True,
                             fields=decoded)
 
         def _paint_live(text, hexed, proto_id, decoded, fields=None):
@@ -3710,6 +4239,7 @@ def decoder_page():
 
         _bind_decoder_page('show_dbc_upload_dialog', _show_dbc_upload_dialog_impl)
         _bind_decoder_page('toggle_live', _toggle_live_impl)
+        _bind_decoder_page('load_rf_sample', _load_rf_sample_impl)
 
 def firmware_page():
     """Firmware: compile and flash ESP32 firmware.
@@ -3823,9 +4353,19 @@ def firmware_page():
 
         flash_btn.disable()
         progress.value = 0
-        status_label.text = 'Starting...'
+        status_label.text = 'Preparing port...'
 
         try:
+            # Auto-disconnect any active device holding the target port before flashing
+            for dev in list(device_manager.get_all_devices()):
+                if getattr(dev, 'port', None) == port and getattr(dev, 'status', None) in ('connected', 'streaming'):
+                    await serial_reader.stop_device(dev.id)
+                    if dev.session_id:
+                        await session_recorder.stop_session(dev.session_id)
+                        dev.session_id = None
+                    await device_manager.disconnect(dev.id)
+                    ui.notify(f'Disconnected {dev.name or port} before flashing', type='info')
+
             bin_path = None
 
             if is_custom_bin:
@@ -3833,10 +4373,10 @@ def firmware_page():
                 status_label.text = 'Using pre-compiled binary'
                 progress.value = 30
             else:
-                # Compile the sketch
+                # Compile the sketch off the event loop
                 status_label.text = 'Compiling...'
                 progress.value = 10
-                result = compile_sketch(Path(source_path), fqbn)
+                result = await asyncio.to_thread(compile_sketch, Path(source_path), fqbn)
                 if result.returncode != 0:
                     ui.notify(
                         f'Compilation failed: {result.stderr[:200]}',
@@ -3856,10 +4396,10 @@ def firmware_page():
                     progress.value = 0
                     return
 
-            # Flash
+            # Flash off the event loop
             status_label.text = 'Flashing...'
             progress.value = 60
-            result = flash_firmware(bin_path, port)
+            result = await asyncio.to_thread(flash_firmware, bin_path, port)
             if result.returncode != 0:
                 ui.notify(
                     f'Flash failed: {result.stderr[:200]}',
@@ -3896,39 +4436,36 @@ def firmware_page():
 
     # ── Build UI ────────────────────────────────────────────────────────
     with container:
-        ui.label('Firmware Flashing').classes('text-2xl font-bold')
+        ui.label('Firmware Flashing').classes('us-title')
         ui.label(
             'Compile and flash ESP32 firmware. Select a board, port, and '
             'firmware source, then click Flash.'
-        ).classes('text-sm opacity-70')
+        ).classes('us-body us-muted')
 
         # Board selection
-        with ui.card().classes('w-full p-4'):
-            ui.label('Board').classes('text-sm font-semibold')
+        with ui.column().classes('us-card w-full gap-2 !p-4'):
+            ui.label('Board').classes('us-subhead')
             board_select = ui.select(
                 options={},
                 value=None,
                 label='Select board',
-            ).classes('w-full').props('outlined dense')
+            ).classes('w-full us-input').props('outlined dense')
             _populate_boards()
 
         # Port selection
-        with ui.card().classes('w-full p-4'):
-            ui.label('Serial Port').classes('text-sm font-semibold')
+        with ui.column().classes('us-card w-full gap-2 !p-4'):
+            ui.label('Serial Port').classes('us-subhead')
             port_select = ui.select(
                 options={},
                 value=None,
                 label='Select port',
-            ).classes('w-full').props('outlined dense')
+            ).classes('w-full us-input').props('outlined dense')
             _populate_ports()
-            ui.button(
-                'Refresh Ports',
-                on_click=lambda: _populate_ports(),
-            ).classes('mt-2')
+            _btn('Refresh Ports', 'us-btn-secondary', lambda: _populate_ports())
 
         # Firmware source tabs
-        with ui.card().classes('w-full p-4'):
-            ui.label('Firmware Source').classes('text-sm font-semibold')
+        with ui.column().classes('us-card w-full gap-2 !p-4'):
+            ui.label('Firmware Source').classes('us-subhead')
             source_tabs = ui.tabs().classes('w-full')
             with source_tabs:
                 ui.tab('Examples')
@@ -3940,36 +4477,34 @@ def firmware_page():
                         options={},
                         value=None,
                         label='Select example',
-                    ).classes('w-full').props('outlined dense')
+                    ).classes('w-full us-input').props('outlined dense')
                     _populate_examples()
 
                 with ui.tab_panel('Custom'):
                     ui.label(
                         'Upload a .ino sketch (will be compiled) or a '
                         'pre-compiled .bin file.'
-                    ).classes('text-xs opacity-70')
+                    ).classes('us-micro us-muted')
                     ui.upload(
                         on_upload=_on_upload,
                         multiple=False,
                     ).classes('w-full')
                     custom_path_label = ui.label(
                         'No file selected'
-                    ).classes('text-xs opacity-70 mt-1')
+                    ).classes('us-micro us-muted mt-1')
 
             source_tabs.on('update:model-value', _on_tab_change)
 
         # Flash controls
-        with ui.card().classes('w-full p-4'):
-            ui.label('Flash').classes('text-sm font-semibold')
-            flash_btn = ui.button(
-                'Flash Firmware',
-                on_click=_do_flash,
-            ).classes('w-full').props('color=primary')
+        with ui.column().classes('us-card w-full gap-2 !p-4'):
+            ui.label('Flash').classes('us-subhead')
+            flash_btn = _btn('Flash Firmware', 'us-btn-primary', _do_flash)
+            flash_btn.classes('w-full')
             progress = ui.linear_progress(
                 value=0,
                 show_value=False,
             ).classes('w-full mt-2')
-            status_label = ui.label('Ready').classes('text-xs opacity-70 mt-1')
+            status_label = ui.label('Ready').classes('us-micro us-muted mt-1')
 
 
 def rebuild():
@@ -4145,7 +4680,6 @@ def _seed_demo_alerts():
     asyncio.create_task(feed())
 
 
-@ui.page('/')
 def _seed_demo_session():
     """Record a real session into the real recorder, for previewing the replay.
 
@@ -4305,6 +4839,7 @@ def _seed_demo_performance():
 
 
 
+@ui.page('/')
 @ui.page('/smoke/{tab}')
 def main_page(tab: str = 'devices', with_device: bool = False):
     """Build the shell.

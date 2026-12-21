@@ -721,7 +721,8 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
     FRAME_TYPE = 0x01
     PAYLOAD_LEN = 27
     FRAME_LEN = 34
-    _PAYLOAD_STRUCT = struct.Struct("<IBBBBhHHHHHH3BH")
+    _PAYLOAD_STRUCT = struct.Struct("<IBBBBhHHHHHH3BbB")
+    _HEADER = bytes([0xAA, 0x55, VERSION, FRAME_TYPE, PAYLOAD_LEN])
     CLASS_NAMES = {
         0: "NORMAL",
         1: "CONGESTION",
@@ -777,26 +778,8 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
         received_crc = struct.unpack_from("<H", frame, 32)[0]
         return 0.98 if expected_crc == received_crc else 0.85
 
-    def decode(self, raw_data: bytes) -> Dict[str, Any]:
-        """Scan for sync 0xAA 0x55, verify CRC-16/CCITT-FALSE, and unpack all fields."""
-        if not isinstance(raw_data, (bytes, bytearray)) or len(raw_data) < self.FRAME_LEN:
-            return {
-                "type": self.protocol_id,
-                "error": f"Frame too short ({len(raw_data) if raw_data else 0} < {self.FRAME_LEN} bytes)",
-                "crc_valid": False,
-                "raw": bytes(raw_data).hex() if raw_data else "",
-            }
-
-        idx = self._find_frame_offset(raw_data)
-        if idx is None:
-            return {
-                "type": self.protocol_id,
-                "error": "Sync/header (0xAA 0x55 0x01 0x01 0x1B) not found",
-                "crc_valid": False,
-                "raw": bytes(raw_data).hex(),
-            }
-
-        frame = bytes(raw_data[idx : idx + self.FRAME_LEN])
+    def _unpack_frame(self, frame: bytes, sync_offset: int = 0) -> Dict[str, Any]:
+        """Verify CRC-16/CCITT-FALSE and unpack a 34-byte RF Sentinel frame."""
         expected_crc = crc16_ccitt_false(frame[2:32])
         received_crc = struct.unpack_from("<H", frame, 32)[0]
         crc_valid = expected_crc == received_crc
@@ -817,7 +800,8 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
             prob0_q8,
             prob1_q8,
             prob2_q8,
-            reserved,
+            noise_floor_dbm,
+            adc_rms,
         ) = self._PAYLOAD_STRUCT.unpack_from(frame, 5)
 
         result: Dict[str, Any] = {
@@ -825,7 +809,7 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
             "version": frame[2],
             "frame_type": frame[3],
             "payload_len": frame[4],
-            "sync_offset": idx,
+            "sync_offset": sync_offset,
             "timestamp_ms": timestamp_ms,
             "channel": channel,
             "predicted_class": predicted_class,
@@ -839,6 +823,7 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
                 "synthetic": bool(flags & 0x01),
                 "dma_active": bool(flags & 0x02),
                 "anomaly_alert": bool(flags & 0x04),
+                "empty_window": bool(flags & 0x08),
             },
             "rssi_mean_dbm": round(rssi_mean_dbm_x100 / 100.0, 2),
             "rssi_std_db": round(rssi_std_x100 / 100.0, 2),
@@ -853,7 +838,8 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
                 round(prob2_q8 / 255.0, 4),
             ],
             "class_probs_q8": [prob0_q8, prob1_q8, prob2_q8],
-            "reserved": reserved,
+            "noise_floor_dbm": noise_floor_dbm,
+            "adc_rms": adc_rms,
             "crc16": received_crc,
             "expected_crc16": expected_crc,
             "crc_valid": crc_valid,
@@ -864,12 +850,88 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
             )
         return result
 
-    def encode(self, data: Optional[Dict[str, Any]] = None, **kwargs: Any) -> bytes:
+    def decode(self, raw_data: bytes) -> Dict[str, Any]:
+        """Scan for sync 0xAA 0x55, verify CRC-16/CCITT-FALSE, and unpack all fields."""
+        if not isinstance(raw_data, (bytes, bytearray)) or len(raw_data) < self.FRAME_LEN:
+            return {
+                "type": self.protocol_id,
+                "error": f"Frame too short ({len(raw_data) if raw_data else 0} < {self.FRAME_LEN} bytes)",
+                "crc_valid": False,
+                "raw": bytes(raw_data).hex() if raw_data else "",
+            }
+
+        idx = self._find_frame_offset(raw_data)
+        if idx is None:
+            return {
+                "type": self.protocol_id,
+                "error": "Sync/header (0xAA 0x55 0x01 0x01 0x1B) not found",
+                "crc_valid": False,
+                "raw": bytes(raw_data).hex(),
+            }
+
+        frame = bytes(raw_data[idx : idx + self.FRAME_LEN])
+        return self._unpack_frame(frame, sync_offset=idx)
+
+    def decode_stream(self, buf: bytearray) -> List[Dict[str, Any]]:
+        """Extract and decode every complete 34-byte frame from ``buf`` in-place.
+
+        Scans ``buf`` for ``0xAA 0x55 0x01 0x01 0x1B``, decodes both CRC-valid
+        and CRC-invalid frames, removes consumed/skipped prefix bytes from
+        ``buf``, and leaves any trailing ``<34B`` partial frame in ``buf``.
+        """
+        frames: List[Dict[str, Any]] = []
+        pos = 0
+        n = len(buf)
+
+        while pos < n:
+            idx = buf.find(self.SYNC, pos)
+            if idx == -1:
+                pos = n
+                break
+
+            remaining = n - idx
+            if remaining < 5:
+                # Could be a partial header at the end of the buffer.
+                pos = idx
+                break
+
+            if (
+                buf[idx + 2] != self.VERSION
+                or buf[idx + 3] != self.FRAME_TYPE
+                or buf[idx + 4] != self.PAYLOAD_LEN
+            ):
+                pos = idx + 1
+                continue
+
+            if remaining < self.FRAME_LEN:
+                # Valid 5-byte header, waiting for remaining bytes of the 34-byte frame.
+                pos = idx
+                break
+
+            frame = bytes(buf[idx : idx + self.FRAME_LEN])
+            frames.append(self._unpack_frame(frame, sync_offset=idx))
+            pos = idx + self.FRAME_LEN
+
+        if pos > 0:
+            del buf[:pos]
+        return frames
+
+    def encode(
+        self,
+        data: Optional[Dict[str, Any]] = None,
+        noise_floor_dbm: Optional[int] = None,
+        adc_rms: Optional[int] = None,
+        **kwargs: Any,
+    ) -> bytes:
         """Encode an RF Sentinel telemetry dict/kwargs into a 34-byte CRC-16 frame."""
         fields: Dict[str, Any] = {}
         if data:
             fields.update(data)
         fields.update(kwargs)
+        if noise_floor_dbm is not None:
+            fields["noise_floor_dbm"] = noise_floor_dbm
+        if adc_rms is not None:
+            fields["adc_rms"] = adc_rms
 
         timestamp_ms = int(fields.get("timestamp_ms", 0)) & 0xFFFFFFFF
         channel = max(0, min(255, int(fields.get("channel", 1))))
@@ -888,6 +950,7 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
                 (0x01 if raw_flags.get("synthetic") else 0)
                 | (0x02 if raw_flags.get("dma_active") else 0)
                 | (0x04 if raw_flags.get("anomaly_alert") else 0)
+                | (0x08 if raw_flags.get("empty_window") else 0)
             )
         else:
             flags = int(raw_flags) & 0xFF
@@ -924,7 +987,8 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
         while len(probs_q8) < 3:
             probs_q8.append(0)
 
-        reserved = int(fields.get("reserved", 0)) & 0xFFFF
+        noise_floor = max(-128, min(127, int(fields.get("noise_floor_dbm", -95))))
+        adc_rms_val = max(0, min(255, int(fields.get("adc_rms", 0))))
 
         header = bytes([0xAA, 0x55, self.VERSION, self.FRAME_TYPE, self.PAYLOAD_LEN])
         payload = self._PAYLOAD_STRUCT.pack(
@@ -943,7 +1007,8 @@ class RFSentinelBinaryDecoder(ProtocolDecoder):
             probs_q8[0],
             probs_q8[1],
             probs_q8[2],
-            reserved,
+            noise_floor,
+            adc_rms_val,
         )
         body = header + payload
         crc = crc16_ccitt_false(body[2:32])

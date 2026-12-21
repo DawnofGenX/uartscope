@@ -1,7 +1,9 @@
 """Serial Reader — async data acquisition from serial ports."""
 import asyncio
 import logging
+import os
 import select
+import threading
 from typing import Optional, Callable
 from datetime import datetime
 
@@ -96,6 +98,18 @@ class SerialReader:
     def __init__(self):
         self._read_tasks: dict = {}  # device_id -> asyncio.Task
         self._running = False
+        self._listeners: set = set()
+        self._listeners_lock = threading.RLock()
+
+    def add_listener(self, cb: Callable) -> None:
+        """Register a pub/sub listener called as cb(device_id, session_id, serial_data)."""
+        with self._listeners_lock:
+            self._listeners.add(cb)
+
+    def remove_listener(self, cb: Callable) -> None:
+        """Unregister a previously registered pub/sub listener."""
+        with self._listeners_lock:
+            self._listeners.discard(cb)
 
     async def start_device(
         self,
@@ -170,6 +184,12 @@ class SerialReader:
         while True:
             try:
                 conn = device.serial_conn
+                if (
+                    isinstance(getattr(device, "port", None), str)
+                    and device.port.startswith("/dev/")
+                    and not os.path.exists(device.port)
+                ):
+                    raise serial.SerialException(f"Device port {device.port} disconnected")
                 if not conn or not conn.is_open:
                     logger.warning(f"Serial port not open for {device.name}, waiting...")
                     await asyncio.sleep(2)
@@ -184,7 +204,19 @@ class SerialReader:
                 break
             except serial.SerialException as e:
                 logger.error(f"Serial read error on {device.name}: {e}")
+                try:
+                    if device.serial_conn is not None:
+                        device.serial_conn.close()
+                except Exception:
+                    pass
+                device.serial_conn = None
                 device.status = "error"
+                device.error_count += 1
+                try:
+                    from app.core.performance_tracker import performance_tracker
+                    await performance_tracker.on_error(device.id, "timeout")
+                except Exception as perf_err:
+                    logger.debug(f"Failed to record disconnect error: {perf_err}")
                 await asyncio.sleep(2)
             except Exception as e:
                 logger.error(f"Unexpected error in read loop for {device.name}: {e}")
@@ -208,15 +240,27 @@ class SerialReader:
             decoded = frame.decode("utf-8", errors="replace").strip()
             serial_data = SerialData(decoded, frame, decode_error=True)
 
-        if not serial_data:
+        if not serial_data and not frame:
             return
         device.last_seen = datetime.utcnow()
         device.bytes_received += len(frame)
         device.packet_count += 1
-        if asyncio.iscoroutinefunction(on_data):
-            await on_data(device.id, session_id, serial_data)
-        else:
-            on_data(device.id, session_id, serial_data)
+        if on_data is not None:
+            if asyncio.iscoroutinefunction(on_data):
+                await on_data(device.id, session_id, serial_data)
+            else:
+                on_data(device.id, session_id, serial_data)
+
+        with self._listeners_lock:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                if asyncio.iscoroutinefunction(cb):
+                    await cb(device.id, session_id, serial_data)
+                else:
+                    cb(device.id, session_id, serial_data)
+            except Exception as exc:
+                logger.error(f"Serial listener error for {device.id}: {exc}")
 
     async def _read_line_framed(self, device, session_id, on_data, conn):
         """One newline-delimited line per delivery. Unchanged legacy behaviour."""
@@ -260,6 +304,12 @@ class SerialReader:
             chunk = _read_available(conn)
             if chunk:
                 buffer.extend(chunk)
+            elif (
+                isinstance(getattr(device, "port", None), str)
+                and device.port.startswith("/dev/")
+                and not os.path.exists(device.port)
+            ):
+                raise serial.SerialException(f"Device port {device.port} disconnected")
 
 
 # Singleton

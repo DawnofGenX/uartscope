@@ -29,7 +29,7 @@ class TestCompileSketch:
             result = compile_sketch(sketch_dir, fqbn)
 
             mock_run.assert_called_once_with(
-                ['/fake/arduino-cli', 'compile', '--fqbn', fqbn, str(sketch_dir)],
+                ['/fake/arduino-cli', 'compile', '--export-binaries', '--fqbn', fqbn, str(sketch_dir)],
                 capture_output=True,
                 text=True,
                 # A compile now carries a timeout: a hung arduino-cli used to hold the HTTP

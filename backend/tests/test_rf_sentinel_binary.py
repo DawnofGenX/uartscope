@@ -20,12 +20,14 @@ from app.models import DeviceCreate
 EXPECTED_METRICS = (
     "rssi_mean_dbm",
     "rssi_std_db",
+    "noise_floor_dbm",
     "pkt_rate_hz",
     "mgmt_pct",
     "deauth_count",
     "predicted_class",
     "confidence",
     "inference_us",
+    "adc_rms",
     "dma_drops",
 )
 
@@ -55,7 +57,7 @@ class TestRFSentinelBinaryDecoder:
             "channel": 6,
             "predicted_class": 2,
             "confidence": 0.9412,
-            "flags": 0b110,  # dma_active + anomaly_alert
+            "flags": 0b1110,  # dma_active + anomaly_alert + empty_window
             "rssi_mean_dbm": -52.30,
             "rssi_std_db": 4.12,
             "pkt_rate_hz": 845,
@@ -64,6 +66,8 @@ class TestRFSentinelBinaryDecoder:
             "inference_us": 318,
             "dma_drops": 1,
             "class_probs": [0.02, 0.04, 0.94],
+            "noise_floor_dbm": -92,
+            "adc_rms": 19,
         }
         raw = self.decoder.encode(sample)
         assert len(raw) == 34
@@ -85,12 +89,15 @@ class TestRFSentinelBinaryDecoder:
         assert decoded["predicted_class"] == 2
         assert decoded["class_name"] == "DEAUTH_JAMMING"
         assert decoded["confidence"] == pytest.approx(0.9412, abs=0.005)
-        assert decoded["flags"] == 0b110
+        assert decoded["flags"] == 0b1110
         assert decoded["flags_decoded"] == {
             "synthetic": False,
             "dma_active": True,
             "anomaly_alert": True,
+            "empty_window": True,
         }
+        assert decoded["noise_floor_dbm"] == -92
+        assert decoded["adc_rms"] == 19
         assert decoded["rssi_mean_dbm"] == pytest.approx(-52.30, abs=0.01)
         assert decoded["rssi_std_db"] == pytest.approx(4.12, abs=0.01)
         assert decoded["pkt_rate_hz"] == 845
@@ -197,6 +204,8 @@ class TestTelemetryEngineRFSentinel:
             inference_us=210,
             dma_drops=2,
             class_probs=[0.05, 0.05, 0.90],
+            noise_floor_dbm=-94,
+            adc_rms=15,
         )
         serial_line = SerialData(
             frame.decode("utf-8", errors="replace"),
@@ -228,6 +237,10 @@ class TestTelemetryEngineRFSentinel:
         assert metric_map["confidence"].value == pytest.approx(0.90, abs=0.01)
         assert metric_map["inference_us"].value == 210.0
         assert metric_map["dma_drops"].value == 2.0
+        assert metric_map["noise_floor_dbm"].value == -94.0
+        assert metric_map["noise_floor_dbm"].unit == "dBm"
+        assert metric_map["adc_rms"].value == 15.0
+        assert metric_map["adc_rms"].unit == "LSB"
 
         latest = self.engine.get_latest_values("rf-dev-1")
         for name in EXPECTED_METRICS:

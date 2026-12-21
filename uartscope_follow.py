@@ -54,6 +54,10 @@ def follow_hook_js(selector: str = ".us-log", tail_px: int = TAIL_PX) -> str:
         else el.__usPinned = false;
         if (t !== el.__usFollow) {
           el.__usFollow = t;
+          el.dispatchEvent(new CustomEvent('follow-change', {
+            detail: { following: t },
+            bubbles: false,
+          }));
           if (window.__usOnFollowChange) window.__usOnFollowChange(t);
         }
       }, {passive: true});
