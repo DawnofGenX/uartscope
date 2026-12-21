@@ -34,7 +34,7 @@ def compile_sketch(
     if timeout is None:
         timeout = DEFAULT_COMPILE_TIMEOUT
     return subprocess.run(
-        [arduino_cli, 'compile', '--fqbn', fqbn, str(sketch_dir)],
+        [arduino_cli, 'compile', '--export-binaries', '--fqbn', fqbn, str(sketch_dir)],
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -50,7 +50,7 @@ def find_compiled_bin(sketch_dir: Path) -> Path | None:
     Returns:
         Path to the most recently modified .bin file, or None if no .bin exists.
     """
-    bins = list(Path(sketch_dir).glob('*.bin'))
+    bins = list(Path(sketch_dir).rglob('*.bin'))
     if not bins:
         return None
     return max(bins, key=lambda p: p.stat().st_mtime)

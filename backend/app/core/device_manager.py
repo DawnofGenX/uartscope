@@ -306,10 +306,36 @@ class DeviceManager:
         except serial.SerialException:
             return False
 
+    def update_device(
+        self,
+        device_id: str,
+        baudrate: Optional[int] = None,
+        protocol: Optional[str] = None,
+        name: Optional[str] = None,
+    ) -> Optional[DeviceInfo]:
+        """Update mutable device configuration fields."""
+        device = self._devices.get(device_id)
+        if not device:
+            return None
+        if baudrate is not None:
+            device.baudrate = baudrate
+            if device.serial_conn is not None and getattr(device.serial_conn, "is_open", False):
+                try:
+                    device.serial_conn.baudrate = baudrate
+                except Exception as exc:
+                    logger.warning(f"Failed to update live baudrate for {device.name}: {exc}")
+        if protocol is not None:
+            device.protocol = protocol
+        if name is not None:
+            device.name = name
+        return device
+
     def get_stats(self) -> Dict:
         """Get aggregate device statistics."""
         total = len(self._devices)
-        connected = sum(1 for d in self._devices.values() if d.status == "connected")
+        connected = sum(
+            1 for d in self._devices.values() if d.status in ("connected", "streaming")
+        )
         streaming = sum(1 for d in self._devices.values() if d.session_id)
         errors = sum(1 for d in self._devices.values() if d.status == "error")
         total_bytes = sum(d.bytes_received for d in self._devices.values())

@@ -5,6 +5,35 @@ All notable changes to UARTScope Pro are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-20
+
+### Added — Linear Obsidian + Geist Mono design system
+
+- **`uartscope_theme.py` rewritten around the Linear Obsidian palette** (`#08090a` canvas -> `#0f1011` panel -> `#191a1b` elevated -> `#23252a` overlay, single indigo accent `#5e6ad2`, Geist Mono for telemetry and micro labels). Contrast is computed, not eyeballed: every text pair lives in `CONTRAST_AUDIT`, and `python3 -m uartscope_theme --audit` prints the measured WCAG ratio and exits `0` only when all 22 pairs hold (a `DRIFT` line fails the audit).
+- **`test_theme_audit.py`** pins the audit CLI, the 22-pair contract and the token wiring.
+
+### Added — RF Sentinel wire v2 and a stateful 34-byte stream reassembler
+
+- **Wire contract v2** (`protocol_decoder.py`): `byte[30]` is the RF baseband noise floor (`int8_t` dBm, `noise_floor_dbm`), `byte[31]` is the ADC1 DMA AC RMS (`uint8_t`, `adc_rms`), and `flags` bit 3 is `RF_FLAG_EMPTY_WINDOW`. CRC-16/CCITT-FALSE is verified over `bytes[2..31]`.
+- **`decode_stream(buf)`** scans for the `0xAA 0x55 0x01 0x01 0x1B` sync, keeps a per-device bytearray, and extracts every complete 34-byte frame from coalesced bursts or split writes without dropping an embedded `0x0A`/whitespace-only binary frame. CRC mismatches are counted and surfaced; `decode()` no longer assumes one buffer == one frame.
+- **`TelemetryEngine`** formats RF Sentinel frames from raw bytes (not decoded text), and records `raw_hex` + summary on session packets.
+
+### Added — live serial streaming and device configuration
+
+- **Serial pub/sub** (`serial_reader.py`): `add_listener(cb)` / `remove_listener(cb)` broadcast `(device_id, session_id, SerialData)` to subscribers; frames are counted by real byte length, not UTF-8 string length, and a disconnect sets an error and tracks the timeout.
+- **UI tap and fan-out** (`desktop_app.py`): `_add_serial_listener` / `_dispatch_serial_tap` let Terminal and Decoder subscribe to a running device stream without restarting `serial_reader.start_device()`; `_resolve_selected_device` auto-selects a streaming or connected device; a follow-scroll event (`follow-change`) is dispatched (`uartscope_follow.py`).
+- **Device configuration:** `PATCH /api/devices/{device_id}` updates baudrate/protocol/name and persists to the database; `device_manager.update_device` is the in-memory call. The detected-port row now offers Baud and Protocol selectors before **Add**, and Devices gained Configure / Disconnect / Delete / Preset actions.
+- **No-trailing-slash routes** (`GET /api/devices`, `GET /api/sessions`, `GET /api/export/.../metrics`) are served directly instead of returning 307 redirects; device stats count `streaming` as connected.
+
+### Fixed
+
+- Crash fixes across Alerts, Charts, Decoder, MQTT, Sessions, Export and Firmware paths (including `_get_session_data_sync`, parsed-summary formatting and the manual-port dialog).
+- CSV export reads `name` / `timestamp` keys emitted by the session recorder and falls back to `metric_name` / `ts`.
+- **Flash offsets:** ESP32 app flash offset corrected from `0x1000` to the standard `0x10000` (`0x0` for merged images and esp32c3/s3/c6 boards); `arduino-cli compile --export-binaries` and recursive `.bin` discovery (`find_compiled_bin`) so the exported binary is actually found.
+- `rf_sentinel` tests, compiler, flasher and e2e tests updated to the new wire bytes/offset; **`test_adversarial_breaks.py`** adds 13 regressions for coalesced/split bursts, CRC error counting, pub/sub listeners, timeout handling, PATCH, CSV keys and offsets.
+
+Verified: `pytest backend/tests` -> **336 passed**; `uartscope_theme --audit` exit 0; ESP32 host tests exit 0. Live ESP32 flash/probe on `/dev/ttyUSB0` still needs the physical board.
+
 ## [2.2.2] - 2026-11-01
 
 ### Fixed
@@ -588,10 +617,11 @@ about what has been redesigned.
 - No tracebacks in the application log across a full pass of every screen.
 - The React frontend in `frontend/` is unchanged and out of scope for v2.
 
+[2.3.0]: https://github.com/DawnofGenX/uartscope/compare/v2.2.2...v2.3.0
 [2.2.2]: https://github.com/DawnofGenX/uartscope/compare/v2.2.1...v2.2.2
 [2.2.1]: https://github.com/DawnofGenX/uartscope/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/DawnofGenX/uartscope/releases/tag/v2.2.0
 [2.0.1]: https://github.com/DawnofGenX/uartscope/releases/tag/v2.0.1
 [2.0.0]: https://github.com/DawnofGenX/uartscope/releases/tag/v2.0.0
-[Unreleased]: https://github.com/DawnofGenX/uartscope/compare/v2.2.2...HEAD
+[Unreleased]: https://github.com/DawnofGenX/uartscope/compare/v2.3.0...HEAD
 [2.1.0]: https://github.com/DawnofGenX/uartscope/compare/v2.0.1...v2.1.0

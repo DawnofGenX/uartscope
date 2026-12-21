@@ -1,5 +1,6 @@
 """Device management API routes."""
 from fastapi import APIRouter, HTTPException, Depends
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 
@@ -8,6 +9,12 @@ from app.core.device_manager import device_manager
 from app.models import DeviceCreate, DeviceResponse, DeviceStatus
 
 router = APIRouter(prefix="/devices", tags=["devices"])
+
+
+class DeviceUpdate(BaseModel):
+    baudrate: Optional[int] = None
+    protocol: Optional[str] = None
+    name: Optional[str] = None
 
 
 @router.get("/detect")
@@ -59,6 +66,7 @@ async def create_device(device: DeviceCreate, db: AsyncSession = Depends(get_db)
     return dev.to_response()
 
 
+@router.get("", response_model=List[DeviceResponse], include_in_schema=False)
 @router.get("/", response_model=List[DeviceResponse])
 async def list_devices(db: AsyncSession = Depends(get_db)):
     """List all registered devices (from database)."""
@@ -91,6 +99,38 @@ async def get_device(device_id: str):
     device = device_manager.get_device(device_id)
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    return device.to_response()
+
+
+@router.patch("/{device_id}", response_model=DeviceResponse)
+async def update_device(
+    device_id: str,
+    body: DeviceUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Update device configuration (baudrate, protocol, name)."""
+    device = device_manager.update_device(
+        device_id,
+        baudrate=body.baudrate,
+        protocol=body.protocol,
+        name=body.name,
+    )
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    from app.database import DeviceModel
+    from sqlalchemy import select
+    result = await db.execute(select(DeviceModel).where(DeviceModel.id == device_id))
+    db_dev = result.scalar_one_or_none()
+    if db_dev is not None:
+        if body.baudrate is not None:
+            db_dev.baudrate = body.baudrate
+        if body.protocol is not None:
+            db_dev.protocol = body.protocol
+        if body.name is not None:
+            db_dev.name = body.name
+        await db.commit()
+
     return device.to_response()
 
 

@@ -248,11 +248,18 @@ async def start_device_stream(device_id: str):
     async def on_data(dev_id=device_id, sess_id=session_id, line: str = ""):
         import time as _time
         _recv_start = _time.time()
+        raw_bytes = getattr(line, "raw_bytes", None)
         parsed = await telemetry_engine.process_line(dev_id, sess_id, line)
-        await session_recorder.record_packet(sess_id, {
+        packet_payload = {
             "device_id": dev_id,
             "raw": line,
-        })
+        }
+        if raw_bytes is not None:
+            packet_payload["raw_hex"] = raw_bytes.hex()
+        summary = getattr(parsed, "formatted", None)
+        if summary is not None:
+            packet_payload["summary"] = summary
+        await session_recorder.record_packet(sess_id, packet_payload)
 
         # Record this line's metrics into the session. Without this every
         # recorded session had an empty metric list and the session Metrics tab
@@ -280,9 +287,19 @@ async def start_device_stream(device_id: str):
                        unit=metric.unit),
             )
 
+        # Record CRC errors if any
+        crc_errs = (getattr(parsed, "decoded", None) or {}).get("crc_errors", 0)
+        if crc_errs > 0:
+            dev = device_manager.get_device(dev_id)
+            if dev is not None:
+                dev.error_count += crc_errs
+            for _ in range(crc_errs):
+                await performance_tracker.on_error(dev_id, "checksum")
+
         # Record performance metrics
         latency_ms = (_time.time() - _recv_start) * 1000
-        await performance_tracker.on_packet_received(dev_id, len(line.encode()), latency_ms)
+        byte_len = len(raw_bytes) if raw_bytes is not None else len(str(line).encode())
+        await performance_tracker.on_packet_received(dev_id, byte_len, latency_ms)
 
         # Get latest metrics and broadcast per-device
         latest = telemetry_engine.get_latest_values(dev_id)

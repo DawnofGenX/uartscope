@@ -28,11 +28,12 @@ async def export_csv(
         session = await session_recorder.load_session(session_id)
         if session:
             for m in session.get("metrics", []):
-                if not metric_name or m.get("metric_name", "").upper() == metric_name.upper():
+                m_name = m.get("name") or m.get("metric_name", "")
+                if not metric_name or m_name.upper() == metric_name.upper():
                     writer.writerow([
-                        m.get("ts", ""),
+                        m.get("ts") or m.get("timestamp", ""),
                         device_id,
-                        m.get("metric_name", ""),
+                        m_name,
                         m.get("value", ""),
                         m.get("unit", ""),
                         session_id,

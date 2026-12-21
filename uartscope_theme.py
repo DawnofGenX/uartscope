@@ -6,32 +6,16 @@ first, deliberately.
 
 Design lineage
 --------------
-Apple's *typographic and spatial discipline*:
-  - one accent colour, reserved for interactive elements
-  - weight ceiling 700 (no 800/900)
-  - negative letter-spacing at every size, not just headlines
-  - headline leading 1.1, body leading 1.47
-  - elevation by surface contrast, never stacked drop shadows
-  - no gradient as decoration
-
-Claude's *warm neutrals*:
-  - every gray carries a yellow-brown undertone; no cool blue-gray
-  - depth from warm ring shadows (0 0 0 1px), not drop shadows
-
-Deliberately NOT adopted from Apple's marketing system: full-viewport
-cinematic section pacing and centred heroes. Serial debugging is a *Monitor*
-surface, where density and glanceability beat a hero. Copying a marketing
-composition here would be composition-slop.
+Linear Obsidian + Geist Mono:
+  - dark-mode-native near-black canvas (#08090a -> #0f1011 -> #191a1b)
+  - whisper-thin semi-transparent white hairlines (rgba(255,255,255,0.08))
+  - single brand indigo accent (#5e6ad2) reserved for interactive elements
+  - Inter with OpenType features "cv01", "ss03"; weight ceiling 600
+  - Geist Mono for telemetry, logs, and uppercase micro labels (ligatures off,
+    tabular-nums on)
 
 Contrast is computed, not eyeballed. Every pair used for text is recorded in
-CONTRAST_AUDIT with its measured WCAG ratio. Values that failed were changed:
-  - Claude's error crimson #b53333 measured 2.77:1 on the panel surface and
-    is unusable; status error is #e2685c (5.06:1 on panel) instead.
-  - terracotta #c96442 measures 4.28:1 as *text* on panel, so accent text uses
-    the lighter coral #e08e6d (5.35:1). Terracotta remains the fill colour, and
-    takes near-black text at 4.73:1.
-  - stone #87867f measures 3.62:1 on the elevated surface, so it is
-    DECORATION ONLY and must never carry body text or an essential label.
+CONTRAST_AUDIT with its measured WCAG ratio.
 """
 
 from __future__ import annotations
@@ -45,38 +29,42 @@ from typing import cast
 # renamed or a value is dropped.
 
 SURFACE: dict[str, str] = {
-    "base": "#141413",      # Anthropic Near Black — app canvas
-    "panel": "#1e1e1c",     # warm step up, keeps the olive undertone
-    "elevated": "#30302e",  # Dark Surface — cards, popovers
-    "overlay": "#383835",   # menus, dialogs
+    "base": "#08090a",      # Linear Obsidian — app canvas
+    "panel": "#0f1011",     # Panel Dark — sidebar, cards, panels
+    "elevated": "#191a1b",  # Level 3 surface — dialogs, popovers
+    "overlay": "#23252a",   # solid dark surface — menus, overlays
     # Recessed wells: the terminal log and code blocks read as *below* the page,
     # so they sit under base rather than above panel.
-    "sunken": "#0e0e0d",
-    "line": "rgba(176,174,165,0.16)",   # hairline, warm not white
-    "line_strong": "rgba(176,174,165,0.30)",
+    "sunken": "#040506",
+    "hover": "rgba(255,255,255,0.04)",
+    "line": "rgba(255,255,255,0.08)",
+    "line_hover": "rgba(255,255,255,0.14)",
+    "line_strong": "rgba(255,255,255,0.16)",
+    "scrollbar": "rgba(255,255,255,0.16)",
+    "scrollbar_hover": "rgba(255,255,255,0.28)",
 }
 
 TEXT: dict[str, str] = {
-    "primary": "#faf9f5",   # Ivory — 17.5:1 on base
-    "secondary": "#b0aea5",  # Warm Silver — 8.29:1 on base, 5.95:1 on elevated
-    "muted": "#87867f",     # Stone — 5.04:1 on base, DECORATION ONLY
-    "inverse": "#141413",   # on an accent fill
+    "primary": "#f7f8f8",   # Primary White — 18.73:1 on base
+    "secondary": "#d0d6e0",  # Silver Gray — 13.64:1 on base, 11.93:1 on elevated
+    "muted": "#8a8f98",     # Tertiary Gray — 6.13:1 on base, 5.36:1 on elevated
+    "inverse": "#ffffff",   # on an accent fill (4.70:1 on #5e6ad2)
 }
 
 ACCENT: dict[str, str] = {
-    "base": "#c96442",      # Terracotta — fills, rails, borders ONLY
-    "text": "#e08e6d",      # lighter coral for accent-coloured TEXT
-    "hover": "#d97757",
-    "pressed": "#b5543a",
-    "quiet": "rgba(201,100,66,0.14)",
+    "base": "#5e6ad2",      # Linear Brand Indigo — fills, rails, primary CTAs
+    "text": "#9ba3ff",      # lighter indigo for accent-coloured TEXT
+    "hover": "#7170ff",
+    "pressed": "#4e58b8",
+    "quiet": "rgba(94,106,210,0.16)",
 }
 
 STATUS: dict[str, str] = {
-    "live": "#2a9d8f",      # teal-green: reads as state, never as brand
-    "idle": "#87867f",
-    "warn": "#e9b44c",      # muted amber, not a saturated red
-    "error": "#e2685c",
-    "info": "#7ba0c8",      # the one cool value; a non-brand semantic
+    "live": "#27b87f",      # emerald-green: reads as state, never as brand
+    "idle": "#8a8f98",
+    "warn": "#f0b443",
+    "error": "#e56060",
+    "info": "#68a3ff",
 }
 
 # Low-alpha washes of the status colours, for hover and selected fills. Kept
@@ -84,25 +72,24 @@ STATUS: dict[str, str] = {
 # place and the tint ratio is a decision, not a typo repeated. Folded into
 # STATUS below as <key>_tint so there is exactly one palette to look at.
 _STATUS_TINT: dict[str, str] = {
-    "error": "rgba(226,104,92,0.12)",
-    "warn": "rgba(233,180,76,0.12)",
-    "info": "rgba(123,160,200,0.12)",
-    "live": "rgba(42,157,143,0.12)",
-    "idle": "rgba(135,134,127,0.12)",
+    "error": "rgba(229,96,96,0.12)",
+    "warn": "rgba(240,180,67,0.12)",
+    "info": "rgba(104,163,255,0.12)",
+    "live": "rgba(39,184,127,0.12)",
+    "idle": "rgba(138,143,152,0.12)",
 }
 STATUS.update({f"{k}_tint": v for k, v in _STATUS_TINT.items()})
 
 TYPE: dict[str, object] = {
     "sans": "'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
-    "mono": "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    "mono": "'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
     "scale": {
         "micro": 11, "caption": 12, "body": 14, "subhead": 16,
         "title": 20, "display": 28, "hero": 40,
     },
-    # Apple tracks tight at EVERY size, not just display sizes.
-    "tracking": {"tight": "-0.028em", "snug": "-0.020em", "label": "0.08em"},
+    "tracking": {"tight": "-0.028em", "snug": "-0.020em", "label": "0.06em"},
     "leading": {"tight": 1.10, "body": 1.47},
-    "weight": {"regular": 400, "medium": 500, "semibold": 600, "bold": 700},
+    "weight": {"regular": 400, "medium": 500, "semibold": 600},
 }
 
 SPACE: dict[str, str] = {
@@ -111,13 +98,13 @@ SPACE: dict[str, str] = {
 }
 
 RADIUS: dict[str, str] = {
-    "sm": "5px", "md": "8px", "lg": "12px", "pill": "980px", "circle": "50%",
+    "sm": "4px", "md": "6px", "lg": "8px", "pill": "980px", "circle": "50%",
 }
 
 ELEVATION: dict[str, str] = {
     "flat": "none",
-    "ring": "0 0 0 1px rgba(176,174,165,0.16)",
-    "ring_accent": "0 0 0 1px rgba(201,100,66,0.55)",
+    "ring": "0 0 0 1px rgba(255,255,255,0.08)",
+    "ring_accent": "0 0 0 1px rgba(94,106,210,0.55)",
     "whisper": "0 4px 24px rgba(0,0,0,0.28)",
 }
 
@@ -152,25 +139,25 @@ _AUDIT_SPEC: list[tuple[str, str, str, str, str]] = [
     ("text-primary on elevated",  "TEXT", "primary", "SURFACE", "elevated", "AAA"),
     ("text-secondary on base",    "TEXT", "secondary", "SURFACE", "base", "AAA"),
     ("text-secondary on panel",   "TEXT", "secondary", "SURFACE", "panel", "AAA"),
-    ("text-secondary on elevated", "TEXT", "secondary", "SURFACE", "elevated", "AA"),
+    ("text-secondary on elevated", "TEXT", "secondary", "SURFACE", "elevated", "AAA"),
     ("accent text on base",       "ACCENT", "text", "SURFACE", "base", "AAA"),
-    ("accent text on panel",      "ACCENT", "text", "SURFACE", "panel", "AA"),
-    ("accent text on elevated",   "ACCENT", "text", "SURFACE", "elevated", "AA"),
-    ("status live on base",       "STATUS", "live", "SURFACE", "base", "AA"),
-    ("status live on panel",      "STATUS", "live", "SURFACE", "panel", "AA"),
+    ("accent text on panel",      "ACCENT", "text", "SURFACE", "panel", "AAA"),
+    ("accent text on elevated",   "ACCENT", "text", "SURFACE", "elevated", "AAA"),
+    ("status live on base",       "STATUS", "live", "SURFACE", "base", "AAA"),
+    ("status live on panel",      "STATUS", "live", "SURFACE", "panel", "AAA"),
     ("status warn on base",       "STATUS", "warn", "SURFACE", "base", "AAA"),
     ("status warn on panel",      "STATUS", "warn", "SURFACE", "panel", "AAA"),
     ("status error on base",      "STATUS", "error", "SURFACE", "base", "AA"),
     ("status error on panel",     "STATUS", "error", "SURFACE", "panel", "AA"),
-    ("status info on base",       "STATUS", "info", "SURFACE", "base", "AA"),
-    ("status info on panel",      "STATUS", "info", "SURFACE", "panel", "AA"),
-    ("inverse text on accent",    "SURFACE", "base", "ACCENT", "base", "AA"),
+    ("status info on base",       "STATUS", "info", "SURFACE", "base", "AAA"),
+    ("status info on panel",      "STATUS", "info", "SURFACE", "panel", "AAA"),
+    ("inverse text on accent",    "TEXT", "inverse", "ACCENT", "base", "AA"),
     ("text-primary on error",     "TEXT", "primary", "STATUS", "error", "AA-large"),
-    # Error is a LIGHT fill, so it takes dark text, not ivory:
+    # Error is a bright fill, so it takes dark text, not near-white:
     ("inverse text on error",     "SURFACE", "base", "STATUS", "error", "AA"),
     # Decoration only — never body text:
     ("muted on base (decor)",     "STATUS", "idle", "SURFACE", "base", "AA"),
-    ("muted on elevated (decor)", "STATUS", "idle", "SURFACE", "elevated", "AA-large"),
+    ("muted on elevated (decor)", "STATUS", "idle", "SURFACE", "elevated", "AA"),
 ]
 
 _GROUPS = {
@@ -188,17 +175,17 @@ CONTRAST_AUDIT: list[tuple[str, str, str, float, str]] = [
 # Ratios measured when the palette was chosen. Kept separate from the rows so
 # a token edit changes the computed ratio and leaves the expectation behind.
 CONTRAST_EXPECTED: dict[str, float] = {
-    "text-primary on base": 17.50, "text-primary on panel": 15.85,
-    "text-primary on elevated": 12.55, "text-secondary on base": 8.29,
-    "text-secondary on panel": 7.51, "text-secondary on elevated": 5.95,
-    "accent text on base": 7.25, "accent text on panel": 6.57,
-    "accent text on elevated": 5.20, "status live on base": 5.55,
-    "status live on panel": 5.02, "status warn on base": 9.74,
-    "status warn on panel": 8.82, "status error on base": 5.59,
-    "status error on panel": 5.06, "status info on base": 6.76,
-    "status info on panel": 6.13, "inverse text on accent": 4.73,
-    "text-primary on error": 3.13, "inverse text on error": 5.59,
-    "muted on base (decor)": 5.04, "muted on elevated (decor)": 3.62,
+    "text-primary on base": 18.73, "text-primary on panel": 17.90,
+    "text-primary on elevated": 16.38, "text-secondary on base": 13.64,
+    "text-secondary on panel": 13.04, "text-secondary on elevated": 11.93,
+    "accent text on base": 8.61, "accent text on panel": 8.23,
+    "accent text on elevated": 7.53, "status live on base": 7.83,
+    "status live on panel": 7.48, "status warn on base": 10.74,
+    "status warn on panel": 10.26, "status error on base": 5.86,
+    "status error on panel": 5.60, "status info on base": 7.85,
+    "status info on panel": 7.50, "inverse text on accent": 4.70,
+    "text-primary on error": 3.20, "inverse text on error": 5.86,
+    "muted on base (decor)": 6.13, "muted on elevated (decor)": 5.36,
 }
 
 
@@ -344,7 +331,12 @@ def build_css() -> str:
     return f"""
 /* ── UARTScope v2 theme ───────────────────────────────────────────────────
    Generated by uartscope_theme.build_css(). Do not edit the output.
-   Apple discipline + Claude warm neutrals + terracotta accent.            */
+   Linear Obsidian + Geist Mono + indigo accent.                            */
+
+:root {{
+  --us-status-error: {st['error']};
+  --us-status-warn: {st['warn']};
+}}
 
 *, *::before, *::after {{ box-sizing: border-box; }}
 
@@ -352,6 +344,7 @@ body, .q-body {{
   background: {s['base']};
   color: {x['primary']};
   {type_rule('14px', weight['regular'], tracking['snug'], leading['body'], x['primary'])}
+  font-feature-settings: "cv01", "ss03";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }}
@@ -364,11 +357,12 @@ body, .q-body {{
 .us-line      {{ border:1px solid {s['line']}; }}
 .us-line-accent {{ border:1px solid {a['quiet']}; }}
 
-/* A card: no border, no drop shadow. Elevation is the surface step alone. */
+/* A card: crisp hairline border on panel surface. */
 .us-card {{
-  background:{s['elevated']};
+  background:{s['panel']};
+  border:1px solid {s['line']};
   border-radius:{r['lg']};
-  padding:{sp['6']};
+  padding:{sp['4']};
 }}
 
 /* ── Type ────────────────────────────────────────────────────────────────── */
@@ -377,27 +371,24 @@ body, .q-body {{
 .us-subhead {{ {type_rule('16px', weight['medium'], tracking['snug'], '1.3', x['primary'])} }}
 .us-body    {{ {type_rule('14px', weight['regular'], tracking['snug'], leading['body'], x['secondary'])} }}
 .us-caption {{ {type_rule('12px', weight['regular'], '0', '1.29', x['secondary'])} }}
-/* Label: the small uppercase run. Tracking is POSITIVE here — the one
-   exception to Apple's tight-everywhere rule, because uppercase micro text
-   needs the air. */
-.us-label   {{ {type_rule('12px', weight['medium'], tracking['label'], '1.33', x['secondary'])}
+/* Label: Geist Mono 11px uppercase with 0.06em tracking. */
+.us-label   {{ {type_rule('11px', weight['medium'], tracking['label'], '1.33', x['secondary'], mono=True)}
                text-transform:uppercase; }}
 .us-micro   {{ {type_rule('11px', weight['regular'], '0', '1.33', x['muted'])} }}
-/* DECORATION ONLY — 3.62:1 on elevated. Never body text or an essential label. */
-.us-muted   {{ color:{x['muted']}; }}
+.us-muted, .us-text-muted {{ color:{x['muted']}; }}
 .us-accent-text {{ color:{a['text']}; }}
-/* Numeric data: monospace, tabular figures so digits don't jitter as they update. */
+/* Numeric data: monospace, tabular figures, ligatures disabled. */
 .us-mono    {{ {type_rule('13px', weight['medium'], '0', '1.4', x['primary'], mono=True)}
-               font-variant-numeric:tabular-nums; }}
+               font-variant-numeric:tabular-nums; font-variant-ligatures:none; }}
 .us-metric  {{ {type_rule('24px', weight['semibold'], tracking['tight'], '1.1', x['primary'], mono=True)}
-               font-variant-numeric:tabular-nums; }}
+               font-variant-numeric:tabular-nums; font-variant-ligatures:none; }}
 
 /* ── Status ──────────────────────────────────────────────────────────────── */
 /* Indicators (dots, rules, text) — never a fill that carries light text. */
 .us-live  {{ color:{st['live']}; }}
 .us-idle  {{ color:{st['idle']}; }}
-.us-warn  {{ color:{st['warn']}; }}
-.us-error {{ color:{st['error']}; }}
+.us-warn, .us-status-warn   {{ color:{st['warn']}; }}
+.us-error, .us-status-error {{ color:{st['error']}; }}
 .us-info  {{ color:{st['info']}; }}
 .us-dot {{
   width:7px; height:7px; border-radius:{r['circle']};
@@ -415,8 +406,8 @@ body, .q-body {{
 }}
 /* A pulsing halo marks the one state that is live right now. Colour alone is
    never the only signal -- every dot is accompanied by its state word. */
-.us-dot-live {{ animation:us-pulse 2.4s ease-in-out infinite; }}
-@keyframes us-pulse {{
+.us-dot-live {{ animation:us-pulse-ring 2.4s ease-in-out infinite; }}
+@keyframes us-pulse-ring {{
   0%, 100% {{ box-shadow:0 0 0 0 {st['live']}33; }}
   50%      {{ box-shadow:0 0 0 4px transparent; }}
 }}
@@ -427,14 +418,15 @@ body, .q-body {{
   background:{SURFACE['sunken']}; padding:{sp['3']};
   border:1px solid {SURFACE['line']}; border-radius:{r['md']};
   font-family:{TYPE['mono']}; font-size:13px;
+  font-variant-ligatures:none; font-variant-numeric:tabular-nums;
   /* A dense log should feel like a column of text, not a stack of boxes. */
   overflow-anchor:none;
 }}
 /* Pre-sticky is a browser default; anchor scrolling would fight follow-mode
    when new rows are inserted, which is exactly what we do not want. */
 .us-log-line {{ line-height:1.55; white-space:pre-wrap; word-break:break-word; }}
-.us-log-error  {{ color:{STATUS['error']}; }}
-.us-log-warn   {{ color:{STATUS['warn']}; }}
+.us-log-error  {{ color:{STATUS['error']}; border-left:2px solid {STATUS['error']}; background:{STATUS['error_tint']}; padding-left:{sp['2']}; }}
+.us-log-warn   {{ color:{STATUS['warn']}; border-left:2px solid {STATUS['warn']}; background:{STATUS['warn_tint']}; padding-left:{sp['2']}; }}
 .us-log-metric {{ color:{STATUS['info']}; }}
 .us-log-json   {{ color:{STATUS['live']}; }}
 .us-log-log    {{ color:{TEXT['secondary']}; }}
@@ -467,7 +459,6 @@ body, .q-body {{
 .us-input.q-field--focused .q-field__label {{ color:{ACCENT['text']} !important; }}
 
 /* ── Charts / telemetry ─────────────────────────────────────────────────── */
-.us-metric {{ font-size:24px; font-weight:{weight['medium']}; letter-spacing:-0.01em; }}
 /* A metric's latest value. Denser than us-card: this is read in a grid, and
    the unit is a separate token so the number stays scannable. */
 .us-metric-pill {{
@@ -536,12 +527,13 @@ body, .q-body {{
 .us-btn-primary {{ background:{a['base']}; color:{x['inverse']}; }}
 .us-btn-primary:hover {{ background:{a['hover']}; }}
 .us-btn-primary:active {{ background:{a['pressed']}; }}
-/* Secondary: warm sand, ring shadow rather than a drop shadow. */
+/* Secondary: Linear translucent surface with top inset highlight. */
 .us-btn-secondary {{
-  background:{s['elevated']}; color:{x['primary']};
-  box-shadow:{e['ring']};
+  background:{s['hover']}; color:{x['primary']};
+  border:1px solid rgba(255,255,255,0.10);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.06);
 }}
-.us-btn-secondary:hover {{ background:{s['overlay']}; }}
+.us-btn-secondary:hover {{ background:rgba(255,255,255,0.08); border-color:{s['line_hover']}; }}
 /* Ghost: text-only, for tertiary actions. */
 /* Ghost buttons still need to read as controls. Bare text (v1 and my first
    pass) meant Silence looked like a label while Delete looked like a button,
@@ -567,7 +559,7 @@ body, .q-body {{
   transition:border-color {mo['fast']};
 }}
 .us-input::placeholder {{ color:{x['muted']}; opacity:1; }}
-.us-input:hover {{ border-color:rgba(176,174,165,0.42); }}
+.us-input:hover {{ border-color:{s['line_hover']}; }}
 /* The focus ring is a real 2px terracotta outline. v1 suppressed focus on every
    form control and left only a border-colour swap. */
 .us-input:focus, .us-input:focus-visible {{
@@ -593,7 +585,7 @@ body, .q-body {{
   position:relative; min-height:44px;
   transition:background {mo['fast']}, color {mo['fast']};
 }}
-.us-rail-item:hover {{ background:rgba(176,174,165,0.08); color:{x['primary']}; }}
+.us-rail-item:hover {{ background:{s['hover']}; color:{x['primary']}; }}
 /* Active state carries THREE signals, not colour alone: a terracotta rail, a
    weight bump, and aria-current. Colour-only is not an accessible state. */
 .us-rail-item[aria-current="page"] {{
@@ -647,11 +639,12 @@ body, .q-body {{
 /* ── Data rows (Operate surfaces) ────────────────────────────────────────── */
 .us-row {{
   display:flex; align-items:center; gap:{sp['3']};
-  padding:10px 12px; border-radius:{r['md']};
-  background:{s['elevated']}; min-height:44px;
+  padding:10px 12px; border-radius:0;
+  background:transparent; border-bottom:1px solid {s['line']};
+  min-height:44px;
   transition:background {mo['fast']};
 }}
-.us-row:hover {{ background:{s['overlay']}; }}
+.us-row:hover {{ background:{s['hover']}; }}
 
 /* ── Motion ──────────────────────────────────────────────────────────────── */
 @keyframes us-pulse {{
@@ -670,9 +663,9 @@ body, .q-body {{
 /* ── Scrollbars ──────────────────────────────────────────────────────────── */
 ::-webkit-scrollbar {{ width:8px; height:8px; }}
 ::-webkit-scrollbar-track {{ background:transparent; }}
-::-webkit-scrollbar-thumb {{ background:rgba(176,174,165,0.22);
+::-webkit-scrollbar-thumb {{ background:{s['scrollbar']};
                             border-radius:{r['pill']}; }}
-::-webkit-scrollbar-thumb:hover {{ background:rgba(176,174,165,0.38); }}
+::-webkit-scrollbar-thumb:hover {{ background:{s['scrollbar_hover']}; }}
 
 /* ── Selection ───────────────────────────────────────────────────────────── */
 ::selection {{ background:{a['quiet']}; color:{x['primary']}; }}
@@ -680,7 +673,7 @@ body, .q-body {{
 
 
 def inject_theme_css(ui) -> None:
-    """Attach the v2 stylesheet and the Inter/JetBrains Mono faces to the page.
+    """Attach the v2 stylesheet and the Inter/Geist Mono faces to the page.
 
     Call once, before any screen is built. Fonts load from a CDN with a
     system-ui fallback, so the app still renders correctly offline.
@@ -696,8 +689,8 @@ def inject_theme_css(ui) -> None:
         '<link rel="preconnect" href="https://fonts.googleapis.com">'
         '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
         '<link href="https://fonts.googleapis.com/css2'
-        '?family=Inter:wght@400;500;600;700'
-        '&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">'
+        '?family=Inter:wght@400;500;600'
+        '&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">'
     )
 
 

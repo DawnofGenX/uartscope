@@ -47,7 +47,7 @@ def test_flash_firmware_calls_esptool(tmp_path):
         "--port", "/dev/ttyUSB0",
         "--baud", "921600",
         "write_flash",
-        "0x1000",
+        "0x10000",
         str(bin_file),
     ]
 
@@ -80,8 +80,8 @@ def test_flash_firmware_custom_baud(tmp_path):
     assert "115200" in cmd
 
 
-def test_flash_firmware_uses_0x1000_offset(tmp_path):
-    """Flash offset is 0x1000 (standard ESP32 app offset)."""
+def test_flash_firmware_uses_0x10000_offset(tmp_path):
+    """Flash offset is 0x10000 (standard ESP32 app offset)."""
     bin_file = tmp_path / "firmware.bin"
     bin_file.write_bytes(b"\x00" * 100)
 
@@ -91,7 +91,7 @@ def test_flash_firmware_uses_0x1000_offset(tmp_path):
         flash_firmware(bin_file, "/dev/ttyUSB0")
 
     cmd = mock_run.call_args[0][0]
-    assert "0x1000" in cmd
+    assert "0x10000" in cmd
 
 
 def test_flash_firmware_returns_completed_process(tmp_path):

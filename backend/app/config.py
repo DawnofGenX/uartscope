@@ -5,7 +5,7 @@ from typing import Optional
 
 class Settings(BaseSettings):
     app_name: str = "UARTScope Pro"
-    app_version: str = "2.2.2"
+    app_version: str = "2.3.0"
     debug: bool = False
 
     # Database

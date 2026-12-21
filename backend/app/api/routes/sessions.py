@@ -58,6 +58,7 @@ async def get_session_info(session_id: str):
     return info
 
 
+@router.get("", response_model=List[dict], include_in_schema=False)
 @router.get("/", response_model=List[dict])
 async def list_sessions():
     """List all sessions."""

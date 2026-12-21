@@ -394,6 +394,7 @@ class ProtocolManager:
         self.register(SPIDecoder())
         self.register(CANDecoder())
         self.register(DBCDecoder())
+        self.register(RFSentinelBinaryDecoder())
 
     def register(self, decoder: ProtocolDecoder):
         """Register a protocol decoder."""
@@ -697,6 +698,321 @@ class DBCDecoder(ProtocolDecoder):
                     data_bytes[byte_idx] = val & 0xFF
 
         return can_id.to_bytes(4, byteorder='big') + bytes(data_bytes)
+
+
+def crc16_ccitt_false(data: bytes) -> int:
+    """Compute CRC-16/CCITT-FALSE (poly=0x1021, init=0xFFFF, no reflection)."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+class RFSentinelBinaryDecoder(ProtocolDecoder):
+    """Decoder for ESP32 RF Sentinel 34-byte CRC-16 binary telemetry + ML frames."""
+
+    SYNC = b"\xAA\x55"
+    VERSION = 0x01
+    FRAME_TYPE = 0x01
+    PAYLOAD_LEN = 27
+    FRAME_LEN = 34
+    _PAYLOAD_STRUCT = struct.Struct("<IBBBBhHHHHHH3BbB")
+    _HEADER = bytes([0xAA, 0x55, VERSION, FRAME_TYPE, PAYLOAD_LEN])
+    CLASS_NAMES = {
+        0: "NORMAL",
+        1: "CONGESTION",
+        2: "DEAUTH_JAMMING",
+    }
+
+    @property
+    def name(self) -> str:
+        return "RF Sentinel Binary"
+
+    @property
+    def protocol_id(self) -> str:
+        return "rf_sentinel_bin"
+
+    @property
+    def description(self) -> str:
+        return "ESP32 RF Sentinel 34-byte CRC-16/CCITT-FALSE binary telemetry + ML frame"
+
+    def _find_frame_offset(self, raw_data: bytes) -> Optional[int]:
+        """Locate the first valid header offset (preferring a CRC-valid frame)."""
+        if not isinstance(raw_data, (bytes, bytearray)) or len(raw_data) < self.FRAME_LEN:
+            return None
+
+        fallback_idx: Optional[int] = None
+        start = 0
+        limit = len(raw_data) - self.FRAME_LEN
+        while start <= limit:
+            idx = raw_data.find(self.SYNC, start)
+            if idx == -1 or idx > limit:
+                break
+            if (
+                raw_data[idx + 2] == self.VERSION
+                and raw_data[idx + 3] == self.FRAME_TYPE
+                and raw_data[idx + 4] == self.PAYLOAD_LEN
+            ):
+                if fallback_idx is None:
+                    fallback_idx = idx
+                frame = raw_data[idx : idx + self.FRAME_LEN]
+                expected_crc = crc16_ccitt_false(frame[2:32])
+                received_crc = struct.unpack_from("<H", frame, 32)[0]
+                if expected_crc == received_crc:
+                    return idx
+            start = idx + 1
+        return fallback_idx
+
+    def can_decode(self, raw_data: bytes) -> float:
+        """Return confidence 0.0-1.0 that raw_data contains an RF Sentinel frame."""
+        idx = self._find_frame_offset(raw_data)
+        if idx is None:
+            return 0.0
+        frame = raw_data[idx : idx + self.FRAME_LEN]
+        expected_crc = crc16_ccitt_false(frame[2:32])
+        received_crc = struct.unpack_from("<H", frame, 32)[0]
+        return 0.98 if expected_crc == received_crc else 0.85
+
+    def _unpack_frame(self, frame: bytes, sync_offset: int = 0) -> Dict[str, Any]:
+        """Verify CRC-16/CCITT-FALSE and unpack a 34-byte RF Sentinel frame."""
+        expected_crc = crc16_ccitt_false(frame[2:32])
+        received_crc = struct.unpack_from("<H", frame, 32)[0]
+        crc_valid = expected_crc == received_crc
+
+        (
+            timestamp_ms,
+            channel,
+            predicted_class,
+            confidence_q8,
+            flags,
+            rssi_mean_dbm_x100,
+            rssi_std_x100,
+            pkt_rate_hz,
+            mgmt_pct_x100,
+            deauth_count,
+            inference_us,
+            dma_drops,
+            prob0_q8,
+            prob1_q8,
+            prob2_q8,
+            noise_floor_dbm,
+            adc_rms,
+        ) = self._PAYLOAD_STRUCT.unpack_from(frame, 5)
+
+        result: Dict[str, Any] = {
+            "type": self.protocol_id,
+            "version": frame[2],
+            "frame_type": frame[3],
+            "payload_len": frame[4],
+            "sync_offset": sync_offset,
+            "timestamp_ms": timestamp_ms,
+            "channel": channel,
+            "predicted_class": predicted_class,
+            "class_name": self.CLASS_NAMES.get(
+                predicted_class, f"UNKNOWN({predicted_class})"
+            ),
+            "confidence": round(confidence_q8 / 255.0, 4),
+            "confidence_q8": confidence_q8,
+            "flags": flags,
+            "flags_decoded": {
+                "synthetic": bool(flags & 0x01),
+                "dma_active": bool(flags & 0x02),
+                "anomaly_alert": bool(flags & 0x04),
+                "empty_window": bool(flags & 0x08),
+            },
+            "rssi_mean_dbm": round(rssi_mean_dbm_x100 / 100.0, 2),
+            "rssi_std_db": round(rssi_std_x100 / 100.0, 2),
+            "pkt_rate_hz": pkt_rate_hz,
+            "mgmt_pct": round(mgmt_pct_x100 / 100.0, 2),
+            "deauth_count": deauth_count,
+            "inference_us": inference_us,
+            "dma_drops": dma_drops,
+            "class_probs": [
+                round(prob0_q8 / 255.0, 4),
+                round(prob1_q8 / 255.0, 4),
+                round(prob2_q8 / 255.0, 4),
+            ],
+            "class_probs_q8": [prob0_q8, prob1_q8, prob2_q8],
+            "noise_floor_dbm": noise_floor_dbm,
+            "adc_rms": adc_rms,
+            "crc16": received_crc,
+            "expected_crc16": expected_crc,
+            "crc_valid": crc_valid,
+        }
+        if not crc_valid:
+            result["error"] = (
+                f"CRC-16 mismatch: got 0x{received_crc:04X}, expected 0x{expected_crc:04X}"
+            )
+        return result
+
+    def decode(self, raw_data: bytes) -> Dict[str, Any]:
+        """Scan for sync 0xAA 0x55, verify CRC-16/CCITT-FALSE, and unpack all fields."""
+        if not isinstance(raw_data, (bytes, bytearray)) or len(raw_data) < self.FRAME_LEN:
+            return {
+                "type": self.protocol_id,
+                "error": f"Frame too short ({len(raw_data) if raw_data else 0} < {self.FRAME_LEN} bytes)",
+                "crc_valid": False,
+                "raw": bytes(raw_data).hex() if raw_data else "",
+            }
+
+        idx = self._find_frame_offset(raw_data)
+        if idx is None:
+            return {
+                "type": self.protocol_id,
+                "error": "Sync/header (0xAA 0x55 0x01 0x01 0x1B) not found",
+                "crc_valid": False,
+                "raw": bytes(raw_data).hex(),
+            }
+
+        frame = bytes(raw_data[idx : idx + self.FRAME_LEN])
+        return self._unpack_frame(frame, sync_offset=idx)
+
+    def decode_stream(self, buf: bytearray) -> List[Dict[str, Any]]:
+        """Extract and decode every complete 34-byte frame from ``buf`` in-place.
+
+        Scans ``buf`` for ``0xAA 0x55 0x01 0x01 0x1B``, decodes both CRC-valid
+        and CRC-invalid frames, removes consumed/skipped prefix bytes from
+        ``buf``, and leaves any trailing ``<34B`` partial frame in ``buf``.
+        """
+        frames: List[Dict[str, Any]] = []
+        pos = 0
+        n = len(buf)
+
+        while pos < n:
+            idx = buf.find(self.SYNC, pos)
+            if idx == -1:
+                pos = n
+                break
+
+            remaining = n - idx
+            if remaining < 5:
+                # Could be a partial header at the end of the buffer.
+                pos = idx
+                break
+
+            if (
+                buf[idx + 2] != self.VERSION
+                or buf[idx + 3] != self.FRAME_TYPE
+                or buf[idx + 4] != self.PAYLOAD_LEN
+            ):
+                pos = idx + 1
+                continue
+
+            if remaining < self.FRAME_LEN:
+                # Valid 5-byte header, waiting for remaining bytes of the 34-byte frame.
+                pos = idx
+                break
+
+            frame = bytes(buf[idx : idx + self.FRAME_LEN])
+            frames.append(self._unpack_frame(frame, sync_offset=idx))
+            pos = idx + self.FRAME_LEN
+
+        if pos > 0:
+            del buf[:pos]
+        return frames
+
+    def encode(
+        self,
+        data: Optional[Dict[str, Any]] = None,
+        noise_floor_dbm: Optional[int] = None,
+        adc_rms: Optional[int] = None,
+        **kwargs: Any,
+    ) -> bytes:
+        """Encode an RF Sentinel telemetry dict/kwargs into a 34-byte CRC-16 frame."""
+        fields: Dict[str, Any] = {}
+        if data:
+            fields.update(data)
+        fields.update(kwargs)
+        if noise_floor_dbm is not None:
+            fields["noise_floor_dbm"] = noise_floor_dbm
+        if adc_rms is not None:
+            fields["adc_rms"] = adc_rms
+
+        timestamp_ms = int(fields.get("timestamp_ms", 0)) & 0xFFFFFFFF
+        channel = max(0, min(255, int(fields.get("channel", 1))))
+        predicted_class = max(0, min(255, int(fields.get("predicted_class", 0))))
+
+        if "confidence_q8" in fields:
+            confidence_q8 = max(0, min(255, int(fields["confidence_q8"])))
+        else:
+            confidence_q8 = max(
+                0, min(255, int(round(float(fields.get("confidence", 1.0)) * 255.0)))
+            )
+
+        raw_flags = fields.get("flags", 0)
+        if isinstance(raw_flags, dict):
+            flags = (
+                (0x01 if raw_flags.get("synthetic") else 0)
+                | (0x02 if raw_flags.get("dma_active") else 0)
+                | (0x04 if raw_flags.get("anomaly_alert") else 0)
+                | (0x08 if raw_flags.get("empty_window") else 0)
+            )
+        else:
+            flags = int(raw_flags) & 0xFF
+
+        if "rssi_mean_dbm_x100" in fields:
+            rssi_mean_x100 = int(fields["rssi_mean_dbm_x100"])
+        else:
+            rssi_mean_x100 = int(round(float(fields.get("rssi_mean_dbm", -50.0)) * 100.0))
+        rssi_mean_x100 = max(-32768, min(32767, rssi_mean_x100))
+
+        if "rssi_std_x100" in fields:
+            rssi_std_x100 = int(fields["rssi_std_x100"])
+        else:
+            rssi_std_x100 = int(round(float(fields.get("rssi_std_db", 2.0)) * 100.0))
+        rssi_std_x100 = max(0, min(65535, rssi_std_x100))
+
+        pkt_rate_hz = max(0, min(65535, int(fields.get("pkt_rate_hz", 100))))
+
+        if "mgmt_pct_x100" in fields:
+            mgmt_pct_x100 = int(fields["mgmt_pct_x100"])
+        else:
+            mgmt_pct_x100 = int(round(float(fields.get("mgmt_pct", 10.0)) * 100.0))
+        mgmt_pct_x100 = max(0, min(65535, mgmt_pct_x100))
+
+        deauth_count = max(0, min(65535, int(fields.get("deauth_count", 0))))
+        inference_us = max(0, min(65535, int(fields.get("inference_us", 120))))
+        dma_drops = max(0, min(65535, int(fields.get("dma_drops", 0))))
+
+        if "class_probs_q8" in fields:
+            probs_q8 = [max(0, min(255, int(p))) for p in fields["class_probs_q8"][:3]]
+        else:
+            probs = fields.get("class_probs", [1.0, 0.0, 0.0])
+            probs_q8 = [max(0, min(255, int(round(float(p) * 255.0)))) for p in probs[:3]]
+        while len(probs_q8) < 3:
+            probs_q8.append(0)
+
+        noise_floor = max(-128, min(127, int(fields.get("noise_floor_dbm", -95))))
+        adc_rms_val = max(0, min(255, int(fields.get("adc_rms", 0))))
+
+        header = bytes([0xAA, 0x55, self.VERSION, self.FRAME_TYPE, self.PAYLOAD_LEN])
+        payload = self._PAYLOAD_STRUCT.pack(
+            timestamp_ms,
+            channel,
+            predicted_class,
+            confidence_q8,
+            flags,
+            rssi_mean_x100,
+            rssi_std_x100,
+            pkt_rate_hz,
+            mgmt_pct_x100,
+            deauth_count,
+            inference_us,
+            dma_drops,
+            probs_q8[0],
+            probs_q8[1],
+            probs_q8[2],
+            noise_floor,
+            adc_rms_val,
+        )
+        body = header + payload
+        crc = crc16_ccitt_false(body[2:32])
+        return body + struct.pack("<H", crc)
 
 
 # Singleton
